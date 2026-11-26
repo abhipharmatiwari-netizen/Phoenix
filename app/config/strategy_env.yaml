@@ -269,23 +269,28 @@ strategies:
     instruments:
       - "NIFTY_IDX"
     params:
-      ema_period: 20
-      timeframe_seconds: 300
-      min_atr: 25.0                  # optimized: was 45.0 - too restrictive (6/19 days)
+      ema_period: 8
+      timeframe_seconds: 180
+      min_atr: null
       require_rsi_falling: true
-      use_adx_filter: false
+      use_adx_filter: true
       adx_period: 14
-      min_adx: 18.0
+      min_adx: 22.0
       require_bearish_di: true
-      min_di_spread: 0.0
-      first_entry_time: "9:30"
-      square_off_time: "15:00"
-      sl_pct: 0.20
-      tp_pct: 0.30
-      trail_buffer_pct: 0.05
-      trail_trigger_pct: 0.10
+      min_di_spread: 6.0
+      first_entry_time: "10:30"
+      square_off_time: "14:15"
+      sl_pct: 0.23
+      tp_pct: 0.36
+      trail_buffer_pct: 0.035
+      trail_trigger_pct: 0.20
+      giveback_pct: 0.50
+      giveback_arm_pct: 0.20
+      decay_tighten_minutes_before_eod: 30
+      decay_tp_multiplier: 0.55
+      decay_trail_buffer_multiplier: 0.70
       dynamic_policy:
-        enabled: true
+        enabled: false
         policy_id: "ema20_nifty_v1"
         freeze_on_entry: true
         hold_bars: 3
