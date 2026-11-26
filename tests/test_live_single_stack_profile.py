@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIVE_COMPOSE_PATH = REPO_ROOT / "docker-compose.live.single.yml"
@@ -12,9 +14,6 @@ SECRETSTORE_LAUNCHER_PATH = REPO_ROOT / "start-docker-secretstore.ps1"
 RELEASE_EVIDENCE_SCRIPT_PATH = REPO_ROOT / "scripts" / "capture_release_evidence.ps1"
 DOCKER_DESKTOP_RUNBOOK_PATH = REPO_ROOT / "docs" / "runbooks" / "docker_desktop_live_deployment.md"
 RELEASE_EVIDENCE_RUNBOOK_PATH = REPO_ROOT / "docs" / "runbooks" / "release_evidence.md"
-VULTR_TUNNEL_ENTRYPOINT_PATH = REPO_ROOT / "scripts" / "ops" / "vultr_reverse_tunnel_entrypoint.sh"
-VULTR_TUNNEL_FALLBACK_PATH = REPO_ROOT / "scripts" / "ops" / "start_vultr_reverse_tunnel.ps1"
-VULTR_TUNNEL_TASK_PATH = REPO_ROOT / "scripts" / "ops" / "install_vultr_reverse_tunnel_task.ps1"
 
 
 def _read_text(path: Path) -> str:
@@ -83,34 +82,22 @@ def test_live_container_healthchecks_use_liveness_not_readiness():
     assert "proxy_pass http://backend/readyz-public;" in nginx_template_text
 
 
-def test_vultr_tunnel_sidecar_uses_liveness_not_trading_readiness():
-    compose_text = _read_text(LIVE_COMPOSE_PATH)
-    entrypoint_text = _read_text(VULTR_TUNNEL_ENTRYPOINT_PATH)
-    fallback_text = _read_text(VULTR_TUNNEL_FALLBACK_PATH)
-    task_text = _read_text(VULTR_TUNNEL_TASK_PATH)
+def test_live_stack_publishes_only_the_loopback_dashboard():
+    compose = yaml.safe_load(_read_text(LIVE_COMPOSE_PATH))
+    services = compose["services"]
 
-    assert "PHOENIX_TUNNEL_LIVENESS_URL" in compose_text
-    assert "http://nginx/nginx-health" in compose_text
-    assert "pidof ssh >/dev/null && curl -fsS http://nginx/nginx-health >/dev/null" in compose_text
-    assert 'PHOENIX_TUNNEL_READY_URL: "${PHOENIX_TUNNEL_READY_URL:-http://nginx/readyz}"' not in compose_text
-    assert "pidof ssh >/dev/null && curl -fsS http://nginx/readyz >/dev/null" not in compose_text
-
-    assert "PHOENIX_TUNNEL_LIVENESS_URL" in entrypoint_text
-    assert "http://nginx/nginx-health" in entrypoint_text
-    assert "Phoenix liveness check failed" in entrypoint_text
-    assert "PHOENIX_TUNNEL_READY_URL" not in entrypoint_text
-    assert "http://nginx/readyz" not in entrypoint_text
-
-    assert 'LocalLivenessPath = "/nginx-health"' in fallback_text
-    assert "Local Phoenix liveness" in fallback_text
-    assert "local Phoenix /readyz" not in task_text
-    assert "local Phoenix nginx liveness" in task_text
+    assert set(services) == {"migrator", "db-preflight", "backend", "nginx"}
+    published_ports = {
+        name: service["ports"] for name, service in services.items() if service.get("ports")
+    }
+    assert published_ports == {"nginx": ["127.0.0.1:80:80"]}
+    assert all(service.get("network_mode") != "host" for service in services.values())
 
 
 def test_secretstore_launcher_builds_all_local_live_images_before_no_build_up():
     script_text = _read_text(SECRETSTORE_LAUNCHER_PATH)
 
-    assert '@("docker", "compose", "-f", $composeFile, "build", "backend", "nginx", "vultr-tunnel")' in script_text
+    assert '@("docker", "compose", "-f", $composeFile, "build", "backend", "nginx")' in script_text
     assert '@("docker", "compose", "-f", $composeFile, "up", "-d", "--no-build", "--force-recreate")' in script_text
 
 
@@ -182,5 +169,5 @@ def test_release_evidence_script_uses_backend_local_readyz():
     assert "RESULT: ONE OR MORE CHECKS FAILED - DO NOT APPROVE RELEASE" in script_text
 
     assert "docker exec phoenix-v9-backend curl http://localhost:8080/readyz" in runbook_text
-    assert "public nginx `/readyz`, which is" in runbook_text
+    assert "nginx `/readyz`, which is" in runbook_text
     assert "-ReadyzUrl http://127.0.0.1:8080/readyz" in runbook_text

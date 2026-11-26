@@ -1,7 +1,7 @@
 # Break-Glass Flatten Runbook
 
 > **Current runtime note:** this action can place live risk-reducing orders.
-> Verify the active Docker Desktop/Vultr backend health and authority path before
+> Verify the local Docker Desktop backend health and authority path before
 > use. OCI VM evidence is historical/restoration-only after 2026-06-29.
 
 **Architecture reference:** §1 (Operating Modes), §3.4 (Ownership States), §15 (API control rules)

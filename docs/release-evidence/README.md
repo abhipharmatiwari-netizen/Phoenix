@@ -37,7 +37,7 @@ The helper redacts secret-like fields, writes a timestamped JSON file to
 `docs/release-evidence/`, and prints the pass/fail result against the criteria
 in `docs/runbooks/release_evidence.md`.
 
-For the active Docker Desktop plus Vultr tunnel runtime, release approval also
+For the local Docker Desktop runtime, release approval also
 requires compose config validation for `docker-compose.live.single.yml`,
 backend-local `/readyz`, backend-local `/health/summary`, authenticated
 `/admin/health/summary`, authenticated `/admin/release-evidence`, redacted

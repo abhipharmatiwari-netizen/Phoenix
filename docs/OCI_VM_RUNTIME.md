@@ -27,14 +27,9 @@ EMA20-only strategy config, green `/health` and `/readyz`, and full
 timestamp above and must not be treated as proof that the retired OCI VM is
 running.
 
-On 2026-06-29 IST, the local replica was also exposed through a Vultr Ubuntu
-reverse proxy at `65.20.69.50` using Docker sidecar
-`phoenix-v9-vultr-tunnel`, which opens an SSH reverse tunnel from the local
-Compose network to Vultr `127.0.0.1:18080`. That proxy is documented separately in
-[Vultr Reverse Proxy For Local Phoenix](runbooks/vultr_reverse_proxy.md). It is
-not an OCI VM runtime signal. HTTPS is active for
-`app.phoenixtechnosolutions.in`, and the Let's Encrypt certificate expires on
-2026-09-26 18:16:46 UTC.
+On 2026-06-29 IST, a Vultr proxy and SSH tunnel provided public access to the
+local replica. That path was retired on 2026-11-26. The Windows dashboard now
+binds to loopback.
 
 ## Evidence Table
 

@@ -1,9 +1,9 @@
 # About Phoenix
 
 Phoenix is an operator-run trading platform. The current active recovery
-deployment is the local Docker Desktop LIVE stack described in
-[Docker Desktop LIVE Deployment](docs/runbooks/docker_desktop_live_deployment.md),
-published through [Vultr Reverse Proxy For Local Phoenix](docs/runbooks/vultr_reverse_proxy.md).
+deployment is the local Docker Desktop LIVE stack. The dashboard is available
+on the Windows PC through loopback. See the
+[Docker Desktop LIVE Deployment](docs/runbooks/docker_desktop_live_deployment.md).
 The OCI VM described in [OCI VM Runtime Evidence](docs/OCI_VM_RUNTIME.md) remains
 the last verified VM baseline, but it is unavailable and is not current running
 evidence.
@@ -14,18 +14,14 @@ runtime glossary and endpoint behavior index live in
 
 ## What Is Running Today
 
-The active 2026-06-29 recovery deployment is:
+The active local deployment uses the following components.
 
 - Windows Docker Desktop running `docker-compose.live.single.yml`.
 - `phoenix-v9-backend` in `APP_ENV=production`, `TRADE_MODE=LIVE`, with
   Postgres-backed control state and broker secrets.
-- `phoenix-v9-web` on `127.0.0.1:80`.
+- `phoenix-v9-web` on `127.0.0.1:8080` on this PC. The bundled Compose
+  file defaults to `127.0.0.1:80`.
 - Windows PostgreSQL 18 database `phoenix`.
-- `phoenix-v9-vultr-tunnel`, a Docker sidecar that waits for nginx readiness
-  and opens the reverse SSH tunnel to Vultr.
-- Vultr nginx at `65.20.69.50` serving
-  `https://app.phoenixtechnosolutions.in`.
-- The Windows Scheduled Task tunnel is installed but disabled as fallback.
 
 The last verified OCI VM deployment was a hub-authoritative Phoenix runtime
 behind nginx:
@@ -89,8 +85,8 @@ recovery mode while the OCI VM is unavailable.
 
 ## Operator Responsibility
 
-Operators must keep the active local Docker/Vultr stack consistent with the
-Docker Desktop and Vultr runbooks. For OCI restoration work, keep
+Operators must keep the active local stack consistent with the
+Docker Desktop runbook. For OCI restoration work, keep
 `/opt/phoenix/phoenix-deploy.env`, `/run/secrets`, the VM-local Postgres
 container, the source checkout at `/opt/phoenix/app`, cron jobs, database backup
 evidence, and nginx certificates consistent with the OCI runbook. Secret values

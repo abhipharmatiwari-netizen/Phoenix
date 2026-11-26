@@ -1,7 +1,7 @@
 # Restore Drill Runbook
 
 > **Current runtime note:** as of 2026-06-29, active production Postgres is the
-> Windows PostgreSQL 18 `phoenix` database used by the Docker Desktop/Vultr
+> Windows PostgreSQL 18 `phoenix` database used by the Docker Desktop
 > stack. The `phoenix-oci-postgres` backup material below is historical
 > restoration evidence only unless a future migration issue reinstates OCI.
 
@@ -157,7 +157,7 @@ WHERE status = 'SUBMITTING'
 
 ### Step 4 — Start Phoenix against the restored database
 
-Use the active Docker Desktop/Vultr deployment path and the same runtime secret
+Use the local Docker Desktop deployment path and the same runtime secret
 process you use in production. The OCI example below is retained only for
 approved restoration drills:
 

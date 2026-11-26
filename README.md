@@ -2,35 +2,29 @@
 
 Phoenix no longer uses the OCI VM as of 2026-06-29. The active runtime is a
 Windows Docker Desktop LIVE stack using Windows PostgreSQL 18 database
-`phoenix`, exposed publicly through a Vultr HTTPS reverse proxy and a
-Docker-managed reverse SSH tunnel sidecar.
+`phoenix`. Open the dashboard on the Windows PC at
+`http://localhost:8080` with the current local override. The bundled Compose
+file by itself uses `http://localhost` on port 80. Both bind to `127.0.0.1`.
 
 The OCI VM evidence remains the last verified production VM baseline before
 retirement, but it is historical only. Do not deploy to, restart, or use the OCI
 VM for current operations unless a future migration issue explicitly reinstates
-that target. Operators should treat the local Docker/Vultr path as the active
+that target. Operators should treat the local Docker Desktop stack as the active
 runtime and the OCI docs as archive/restoration reference.
 
 ## Current Active Recovery Runtime
 
-Validated on 2026-06-29 IST:
-
-| Area | Verified state |
+| Area | Configuration |
 |---|---|
 | Local runtime | Docker Desktop Compose stack from `docker-compose.live.single.yml` |
 | Backend | `phoenix-v9-backend`, healthy, `APP_ENV=production`, `TRADE_MODE=LIVE`, `REQUIRE_LIVE_TRADE_MODE=true` |
-| Web | `phoenix-v9-web`, healthy on `127.0.0.1:80` |
+| Web | `phoenix-v9-web`, bound to `127.0.0.1:8080` on this PC, or port 80 with the bundled manifest alone |
 | Database | Windows PostgreSQL 18 database `phoenix`, user `phoenix_app`; broker secrets are stored in Postgres |
-| Public endpoint | `https://app.phoenixtechnosolutions.in` |
-| Vultr proxy | `phoenix-proxy` at `65.20.69.50`, nginx HTTPS, Let's Encrypt certificate valid until 2026-09-26 18:16:46 UTC |
-| Tunnel owner | Docker sidecar `phoenix-v9-vultr-tunnel`, service `vultr-tunnel`, reverse SSH to Vultr `127.0.0.1:18080`, gated by nginx liveness |
-| Fallback tunnel | Windows Scheduled Task `Phoenix Vultr Reverse Tunnel` remains installed but disabled |
 | Strategy config | EMA20-only for the local LIVE-capable account configuration |
 | OI/ML sidecar | Dormant; retained historical assets are not live order authority |
-| Public health | `/health` and `/login` are reachable through HTTPS; `/readyz` returns HTTP 200 only when trading readiness is green |
+| Dashboard health | `/health` and `/login` are available on loopback. `/readyz` returns HTTP 200 when trading readiness passes. |
 
-Do not expose Postgres to the internet. Do not use `http://65.20.69.50` for
-login or live operations; use the HTTPS domain only.
+Keep nginx on loopback and PostgreSQL accessible only to the local deployment.
 
 ## 2026-06-29 Local LIVE Incident Safeguards
 
@@ -120,26 +114,25 @@ See [OCI VM Runtime Evidence](docs/OCI_VM_RUNTIME.md) for the evidence table.
 ## Operator Reading Order
 
 1. [Docker Desktop LIVE Deployment](docs/runbooks/docker_desktop_live_deployment.md)
-2. [Vultr Reverse Proxy For Local Phoenix](docs/runbooks/vultr_reverse_proxy.md)
-3. [Phoenix Encyclopedia](docs/ENCYCLOPEDIA.md)
-4. [Architecture Contract](ARCHITECTURE.md)
-5. [Documentation Audit](docs/DOCUMENTATION_AUDIT.md)
-6. [OCI VM Runtime Evidence](docs/OCI_VM_RUNTIME.md)
-7. [Kill Switch](docs/runbooks/kill_switch.md)
-8. [Strategy Runtime Diagnostics](docs/runbooks/strategy_runtime_diagnostics.md)
-9. [Broker Credential Update](docs/runbooks/update_broker_credentials.md)
-10. [Restore Drill](docs/runbooks/restore_drill.md)
-11. [OCI LIVE Deployment Runbook](docs/runbooks/oci_live_deployment.md)
-12. [Release Evidence](docs/runbooks/release_evidence.md)
-13. [OCI Runtime Hardening](docs/runbooks/oci_runtime_hardening.md)
-14. [Phoenix Postgres Backup](docs/runbooks/postgres_backup.md)
-15. [OI/ML Shadow Sidecar](docs/runbooks/oi_ml_shadow_sidecar.md)
-16. [OI/ML Data Source Approval](docs/runbooks/oi_ml_data_source_approval.md)
-17. [OI/ML CE Seller Rollout](docs/runbooks/oi_ml_ce_seller_rollout.md)
+2. [Phoenix Encyclopedia](docs/ENCYCLOPEDIA.md)
+3. [Architecture Contract](ARCHITECTURE.md)
+4. [Documentation Audit](docs/DOCUMENTATION_AUDIT.md)
+5. [OCI VM Runtime Evidence](docs/OCI_VM_RUNTIME.md)
+6. [Kill Switch](docs/runbooks/kill_switch.md)
+7. [Strategy Runtime Diagnostics](docs/runbooks/strategy_runtime_diagnostics.md)
+8. [Broker Credential Update](docs/runbooks/update_broker_credentials.md)
+9. [Restore Drill](docs/runbooks/restore_drill.md)
+10. [OCI LIVE Deployment Runbook](docs/runbooks/oci_live_deployment.md)
+11. [Release Evidence](docs/runbooks/release_evidence.md)
+12. [OCI Runtime Hardening](docs/runbooks/oci_runtime_hardening.md)
+13. [Phoenix Postgres Backup](docs/runbooks/postgres_backup.md)
+14. [OI/ML Shadow Sidecar](docs/runbooks/oi_ml_shadow_sidecar.md)
+15. [OI/ML Data Source Approval](docs/runbooks/oi_ml_data_source_approval.md)
+16. [OI/ML CE Seller Rollout](docs/runbooks/oi_ml_ce_seller_rollout.md)
 
 Cloud Run, GCP Secret Manager, Firestore, BigQuery authority, OCI VM, and
 OCIR-only deployment material remain roadmap/reference unless a future audit
-proves they are active. Docker Desktop/Vultr is the current documented LIVE
+proves they are active. Local Docker Desktop is the current documented LIVE
 deployment path.
 
 ## Historical VM Commands
@@ -168,7 +161,7 @@ docker inspect phoenix-oci-watchdog --format '{{json .Mounts}}'
 ```
 
 Do not restart containers, run migrations, update credentials, flatten positions,
-or place/cancel/modify orders unless the active Docker/Vultr runbook explicitly
+or place/cancel/modify orders unless the Docker Desktop runbook explicitly
 requires that action and the operator has approved it.
 
 ## Repository Layout
@@ -177,7 +170,6 @@ requires that action and the operator has approved it.
 app/                              Backend service and trading runtime
 frontend/                         React operations console
 nginx/                            Reverse proxy and frontend image config
-docker/vultr-tunnel/              Reverse SSH tunnel sidecar image
 migrations/                       SQL migrations and bootstrap assets
 scripts/                          Operator and release utility scripts
 ops/cron/                         Root cron definitions for VM-installed jobs
@@ -185,7 +177,6 @@ tests/                            Pytest suite
 docs/OCI_VM_RUNTIME.md            Historical VM evidence snapshot
 docs/ENCYCLOPEDIA.md              Current runtime glossary and endpoint behavior
 docs/runbooks/docker_desktop_live_deployment.md Active local Docker Desktop runbook
-docs/runbooks/vultr_reverse_proxy.md Active Vultr proxy/tunnel runbook
 docs/runbooks/oci_live_deployment.md Historical OCI VM restoration runbook
 docs/runbooks/postgres_backup.md  VM-local Postgres backup automation runbook
 docs/runbooks/oi_ml_shadow_sidecar.md OI/ML shadow sidecar progress and gates

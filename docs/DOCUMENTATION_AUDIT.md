@@ -13,15 +13,18 @@ Windows Scheduled Task to Docker sidecar `phoenix-v9-vultr-tunnel`. On
 `Legacy Recovery Clear` flow that resets stale legacy intraday drawdown
 baselines only after broker flatness/open-order validation.
 
+On 2026-11-26, the Windows deployment moved to loopback-only access and the
+Vultr tunnel was retired.
+
 Scope: repository documentation, environment examples, Compose comments, and
 operator-facing runbooks were checked against the last verified OCI VM evidence
-and the active local Docker/Vultr deployment. After the 2026-06-29 OCI cutoff,
-the local Docker/Vultr runbooks override historical OCI assumptions for active
+and the active local Docker Desktop deployment. After the 2026-06-29 OCI cutoff,
+the Docker Desktop runbook takes precedence for active
 operations; OCI docs remain restoration-only baseline material.
 
-## Runtime Evidence Summary
+## Historical OCI Runtime Evidence Summary
 
-| Area | Verified current state |
+| Area | Last verified OCI state |
 |---|---|
 | Repo path | `/opt/phoenix/app` |
 | Active git | `main`; verify checkout SHA and running image tags from VM release evidence for each rollout |
@@ -63,8 +66,7 @@ Full evidence: [OCI VM Runtime Evidence](OCI_VM_RUNTIME.md).
 | `docs/runbooks/update_broker_credentials.md` | broker credential rotation | MATCHES_OCI_VM | KEEP CURRENT |
 | `docs/runbooks/dashboard-kill-switch.md` | kill-switch dashboard playbook | CURRENT_WITH_LEGACY_RECOVERY_CLEAR | KEEP CURRENT |
 | `docs/runbooks/oi_ml_shadow_sidecar.md` | OI/ML shadow sidecar | CURRENT_DORMANT | KEEP CURRENT |
-| `docs/runbooks/docker_desktop_live_deployment.md` | Docker Desktop/Vultr active runtime | CURRENT_ACTIVE_LOCAL | KEEP CURRENT |
-| `docs/runbooks/vultr_reverse_proxy.md` | Vultr public reverse proxy for local Phoenix | CURRENT_LOCAL_PROXY_HTTPS_ACTIVE | KEEP CURRENT |
+| `docs/runbooks/docker_desktop_live_deployment.md` | Loopback-only Docker Desktop runtime | CURRENT_ACTIVE_LOCAL | KEEP CURRENT |
 | `docs/runbooks/cloud_run_live_deployment.md` | Cloud Run reference | ROADMAP_ONLY | KEEP WITH BANNER |
 | `docs/runbooks/blue_green_cutover.md` | cutover plan | ROADMAP_ONLY_FOR_CURRENT_VM | KEEP WITH BANNER |
 | `docs/runbooks/restore_drill.md` | restore drill | CURRENT_WITH_OCI_NOTE | KEEP CURRENT |
@@ -80,8 +82,8 @@ Full evidence: [OCI VM Runtime Evidence](OCI_VM_RUNTIME.md).
 
 | Prior mismatch | Current resolution |
 |---|---|
-| Top-level docs still described the unavailable OCI VM as the only current source of truth | `README.md`, `ABOUTME.md`, `ARCHITECTURE.md`, and `docs/ENCYCLOPEDIA.md` now distinguish the active local Docker/Vultr recovery runtime from the last verified OCI VM baseline |
-| Public access for the local OCI-VM replica was not documented | `docs/runbooks/vultr_reverse_proxy.md` now records the Vultr `phoenixproxy` user, Docker tunnel sidecar, SSH reverse tunnel, nginx localhost proxy, GoDaddy DNS A record, active HTTPS state, certificate expiry, HTTP-to-HTTPS redirect, and verification steps |
+| Top-level docs still described the unavailable OCI VM as the only current source of truth | `README.md`, `ABOUTME.md`, `ARCHITECTURE.md`, and `docs/ENCYCLOPEDIA.md` describe the active loopback deployment and refer to the last verified OCI VM baseline |
+| Local deployment still included a public proxy and tunnel | The Compose service and launcher were removed. The operator runbook now directs dashboard access through Windows loopback. |
 | Docker Desktop local replica evidence was stale while the OCI VM was unavailable | `docs/runbooks/docker_desktop_live_deployment.md` now records the 2026-06-28 local LIVE-capable stack, Windows PostgreSQL 18 `phoenix` wiring, 36 public plus 6 `legacy_phoneix` tables, EMA20-only control-plane state, green `/readyz`, and the audited recovery/table-owner repair performed during validation |
 | Docs described old local image tags as current | Current operator docs require verifying checkout SHA and running image tags from VM release evidence instead of hard-coding stale SHA examples |
 | Docs described `phoenix-oci-postgres` as unmanaged and lacking health | Current docs describe the Compose-managed `vm-local-postgres` profile and healthy container evidence |
@@ -110,7 +112,6 @@ Full evidence: [OCI VM Runtime Evidence](OCI_VM_RUNTIME.md).
 | Previously exposed secret values still require rotation | P0 | `docs/OCI_VM_RUNTIME.md`, `README.md` |
 | Phoenix DB backups are VM-local only and do not provide PITR/off-host recovery | P1 | `docs/runbooks/postgres_backup.md`, `docs/runbooks/restore_drill.md` |
 | Local Docker Desktop LIVE-capable recovery runtime is not a durable long-term production replacement for a dedicated host | P1 | `docs/runbooks/docker_desktop_live_deployment.md`, `docs/OCI_VM_RUNTIME.md` |
-| Vultr public access depends on Docker Desktop, the local Phoenix stack, and `phoenix-v9-vultr-tunnel` remaining up | P1 | `docs/runbooks/vultr_reverse_proxy.md` |
 | Phoenix still shares the VM with capped unrelated workloads | P2 | `docs/OCI_VM_RUNTIME.md`, `docs/runbooks/oci_runtime_hardening.md` |
 | Deployment-env backup retention and forbidden secret-like scanning remain open | P1 | `docs/OCI_VM_RUNTIME.md`, `docs/runbooks/oci_live_deployment.md` |
 
@@ -121,7 +122,6 @@ Full evidence: [OCI VM Runtime Evidence](OCI_VM_RUNTIME.md).
 | `README.md` | concise production entrypoint and reading order |
 | `docs/ENCYCLOPEDIA.md` | glossary for current runtime terms, endpoint behavior, and dashboard health interpretation |
 | `docs/runbooks/docker_desktop_live_deployment.md` | active local Docker Desktop recovery runtime |
-| `docs/runbooks/vultr_reverse_proxy.md` | active Vultr HTTPS proxy and tunnel sidecar |
 | `docs/OCI_VM_RUNTIME.md` | last verified OCI VM evidence snapshot |
 | `docs/runbooks/oci_live_deployment.md` | OCI restoration/deployment runbook |
 | `ARCHITECTURE.md` | production contract with current runtime preface |

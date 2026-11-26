@@ -11,7 +11,7 @@ This guide is read-only unless it explicitly tells the operator to redeploy thro
 ## Preconditions
 
 - You have log access for the backend container or host log volume.
-- You are operating the current Docker Desktop/Vultr deployment described in
+- You are operating the local Docker Desktop deployment described in
   [Docker Desktop LIVE Deployment](docker_desktop_live_deployment.md). OCI VM
   evidence is historical/restoration-only after 2026-06-29.
 - You can capture `/readyz`, backend logs, and the startup snapshot artifact before making changes.
@@ -114,10 +114,10 @@ Key fields:
 
 ## WebSocket connectivity diagnostics
 
-### Expected startup sequence (local/Vultr or restored OCI proxy deployments)
+### Expected startup sequence
 
 After the universe build completes, the stream worker initialises the WebSocket runner.
-On a healthy local/Vultr deployment, or on any future restored OCI deployment,
+On a healthy Docker Desktop deployment or a restored OCI deployment,
 the logs should show in order:
 
 ```

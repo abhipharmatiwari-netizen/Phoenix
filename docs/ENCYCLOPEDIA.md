@@ -1,24 +1,19 @@
 # Phoenix Encyclopedia
 
-Last updated: 2026-07-03.
+Last updated: 2026-11-26.
 
-This is the quick-reference index for the current Phoenix runtime. As of
-2026-07-03, active operations run from the local Docker Desktop LIVE stack and
-Vultr HTTPS proxy. The OCI VM entries below remain the last verified VM baseline
-and restoration reference, not proof that the retired VM is currently running.
+This is the quick-reference index for the current Phoenix runtime. Active
+operations run from the Windows Docker Desktop LIVE stack through loopback.
+The OCI VM entries below serve as the last verified VM baseline and restoration reference.
 
 ## Current Runtime
 
 | Term | Current meaning |
 |---|---|
-| Active recovery runtime | Local Windows Docker Desktop LIVE stack, Windows PostgreSQL 18 `phoenix`, and Vultr HTTPS proxy. |
-| Public URL | `https://app.phoenixtechnosolutions.in`. |
+| Active runtime | Local Windows Docker Desktop LIVE stack and Windows PostgreSQL 18 `phoenix`. |
 | Local backend | `phoenix-v9-backend`, `APP_ENV=production`, `TRADE_MODE=LIVE`, Postgres-backed authority. |
-| Local web | `phoenix-v9-web`, nginx/frontend on `127.0.0.1:80`. |
+| Local web | `phoenix-v9-web` on `127.0.0.1:8080` on this PC. The bundled manifest defaults to `127.0.0.1:80`. |
 | Local database | Windows PostgreSQL 18 database `phoenix`, user `phoenix_app`; broker secrets live in Postgres. |
-| Vultr proxy | `phoenix-proxy` at `65.20.69.50`; nginx terminates HTTPS and proxies to Vultr localhost `127.0.0.1:18080`. |
-| Vultr tunnel sidecar | `phoenix-v9-vultr-tunnel`, Compose service `vultr-tunnel`; owns the reverse SSH tunnel from Docker network `nginx:80` to Vultr `127.0.0.1:18080` and gates on nginx liveness, not trading readiness. |
-| Scheduled Task fallback | `Phoenix Vultr Reverse Tunnel`; installed but disabled while the Docker sidecar is active. |
 | OCI VM | Last verified production VM baseline; retired for active operations on 2026-06-29. |
 | VM checkout | `/opt/phoenix/app`, branch `main`; historical/restoration evidence only unless a future issue reinstates OCI. |
 | Deploy image tag | For the active local runtime, verify with `docker ps --filter name=phoenix-v9 --format '{{.Names}} {{.Image}}'`; historical OCI image tags are archive evidence only. |
@@ -31,21 +26,14 @@ and restoration reference, not proof that the retired VM is currently running.
 | OI/ML sidecar | Dormant and outside the live order authority path. No container is present; the retained image and operator Compose remain with restart `no`, runner/snapshotter/health monitoring disabled, and historical data/log evidence preserved. |
 | Host allow-list | The canonical deployment domain is passed to the backend. Approved browser login works; malformed or unapproved Host values are rejected before protected routes. |
 
-## Active Local/Vultr Path
+## Local Dashboard Path
 
 ```text
-Browser
-  -> https://app.phoenixtechnosolutions.in
-  -> Vultr nginx :443
-  -> Vultr 127.0.0.1:18080
-  -> SSH reverse tunnel owned by phoenix-v9-vultr-tunnel
+Browser on the Windows PC
+  -> http://localhost:8080 (current override) or http://localhost (bundled default)
   -> Docker service nginx:80
   -> Phoenix backend as needed
 ```
-
-Do not use `http://65.20.69.50` for login or live operations. The IP-level
-HTTP path is only a recovery/probe surface. The public UI must use the HTTPS
-domain.
 
 ## Health And Readiness Surfaces
 
@@ -54,11 +42,11 @@ domain.
 | Backend-local `/health` | Operator shell inside backend/nginx path | Liveness and order-path evidence. |
 | Backend-local `/readyz` | Operator shell inside backend container | Full trading-readiness gate. Must be green before automated LIVE entries resume. |
 | Backend-local `/health/summary` | Operator shell inside backend container | Full startup/dependency summary, including internal diagnostics. |
-| Public nginx `/readyz` | Browser/public probe | Redacted readiness. It proves reachability, not full diagnostics. |
-| Public nginx `/nginx-health` | Docker sidecar/proxy liveness | Local nginx liveness used by the Vultr tunnel; it is not a trading-readiness signal. |
-| Public nginx `/health/summary` | Browser/public probe | Redacted summary. Internal schema, watchdog, and account-count fields may be omitted. |
-| Public nginx `/health/alerts` | Dashboard Alerts page and probes | JSON alert-rule payload; must not fall through to SPA HTML. |
-| Public nginx `/health/mitigations` | Dashboard Mitigations page and probes | JSON mitigation payload; must not fall through to SPA HTML. |
+| nginx `/readyz` | Browser and unauthenticated probes | Redacted trading readiness. |
+| nginx `/nginx-health` | Docker health check | nginx liveness. |
+| nginx `/health/summary` | Browser and unauthenticated probes | Redacted summary. Internal schema, watchdog, and account-count fields may be omitted. |
+| nginx `/health/alerts` | Dashboard Alerts page and probes | JSON alert-rule payload. |
+| nginx `/health/mitigations` | Dashboard Mitigations page and probes | JSON mitigation payload. |
 | Authenticated `/admin/health/summary` | Logged-in operator console | Internal schema, watchdog, tracked-account, and readiness details. |
 | Direct `/bff/health/summary`, `/bff/readyz`, `/bff/dashboard/status` | Not supported | Blocked with 404 so the BFF cannot bypass public redaction. |
 
@@ -159,7 +147,6 @@ playbooks are embedded in the runbooks, especially:
 
 - `docs/runbooks/oci_live_deployment.md`
 - `docs/runbooks/docker_desktop_live_deployment.md`
-- `docs/runbooks/vultr_reverse_proxy.md`
 - `docs/runbooks/release_evidence.md`
 - `docs/runbooks/oci_runtime_hardening.md`
 - `docs/runbooks/postgres_backup.md`
@@ -168,7 +155,7 @@ playbooks are embedded in the runbooks, especially:
 - `docs/runbooks/kill_switch.md`
 - `docs/runbooks/restore_drill.md`
 
-When a historical runbook conflicts with the active local/Vultr evidence, the
+When a historical runbook conflicts with the active Docker Desktop evidence, the
 active evidence wins. For OCI restoration, the OCI VM evidence and OCI runbooks
 remain the baseline until a fresh migration audit explicitly reinstates OCI.
 
@@ -177,4 +164,4 @@ remain the baseline until a fresh migration audit explicitly reinstates OCI.
 Cloud Run, GCP Secret Manager, Firestore, BigQuery authority, OCI VM, OCIR-only
 deployment, and external OCI Database for PostgreSQL are not the current
 production operating model unless a future deployment audit proves they are
-active. Docker Desktop/Vultr is the current documented LIVE deployment path.
+active. Local Docker Desktop is the current documented LIVE deployment path.

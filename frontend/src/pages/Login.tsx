@@ -97,31 +97,35 @@ const Login: React.FC = () => {
           </div>
         )}
 
-        <form className="login-form" onSubmit={handleLogin}>
-          <label>
-            Email
-            <input
-              type="email"
-              autoComplete="username"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-          </label>
-          <label>
-            Password
-            <input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </label>
-          <button type="submit" disabled={submitting || offline}>
-            {submitting ? 'Signing in...' : 'Sign in'}
-          </button>
-        </form>
+        {isLoading ? (
+          <div className="notice" role="status">Checking Phoenix session…</div>
+        ) : !isAuthenticated && (
+          <form className="login-form" onSubmit={handleLogin}>
+            <label>
+              Email
+              <input
+                type="email"
+                autoComplete="username"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </label>
+            <button type="submit" disabled={submitting || offline}>
+              {submitting ? 'Signing in...' : 'Sign in'}
+            </button>
+          </form>
+        )}
       </section>
     </main>
   );

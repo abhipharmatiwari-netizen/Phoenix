@@ -9,6 +9,8 @@
 .docker-live.env
 
 # Local state, logs, and volatile data.
+.artifacts/
+.docker-tmp/
 logs/
 state/
 *.log
@@ -23,8 +25,10 @@ __pycache__/
 .test_tmp/
 
 # Development dependencies and tooling.
+.backtest_venv/
 .venv/
 node_modules/
+frontend/build/
 frontend/node_modules/
 frontend/playwright-report/
 frontend/test-results/

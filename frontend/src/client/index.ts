@@ -496,7 +496,23 @@ export function clearAuthSession(): void {
 }
 
 export async function restoreAuthSession(): Promise<string | null> {
-  return refreshStoredSession();
+  if (refreshInFlight) {
+    return refreshInFlight;
+  }
+
+  let launchTicket: string | null = null;
+  if (typeof window !== 'undefined' && window.location.pathname === '/login') {
+    const { hash, hostname, pathname, protocol, search } = window.location;
+    const ticket = new URLSearchParams(hash.slice(1)).get('launch');
+    if (ticket !== null) {
+      window.history.replaceState(window.history.state, '', pathname + search);
+      if (protocol === 'http:' && isLoopbackHostname(hostname) && /^[a-f0-9]{64}$/.test(ticket)) {
+        launchTicket = ticket;
+      }
+    }
+  }
+
+  return refreshStoredSession(launchTicket);
 }
 
 function bffPath(path: string): string {
@@ -512,26 +528,40 @@ function isAuthPath(path: string): boolean {
     || normalized === '/auth/logout';
 }
 
-async function refreshStoredSession(): Promise<string | null> {
+async function refreshStoredSession(launchTicket: string | null = null): Promise<string | null> {
   if (!refreshInFlight) {
-    refreshInFlight = refreshStoredSessionOnce().finally(() => {
+    const refresh = async () => {
+      if (launchTicket) {
+        const token = await refreshStoredSessionOnce(launchTicket);
+        if (token) {
+          return token;
+        }
+      }
+      return refreshStoredSessionOnce();
+    };
+    // Refresh rotates the shared browser cookie. Serialize requests from tabs.
+    const pending = typeof navigator !== 'undefined' && navigator.locks
+      ? navigator.locks.request('phoenix-session-refresh', refresh)
+      : refresh();
+    refreshInFlight = pending.finally(() => {
       refreshInFlight = null;
     });
   }
   return refreshInFlight;
 }
 
-async function refreshStoredSessionOnce(): Promise<string | null> {
+async function refreshStoredSessionOnce(launchTicket?: string): Promise<string | null> {
   let response: Response;
   try {
-    response = await fetch(buildUrl(BACKEND_BASE_URL, '/auth/refresh'), {
+    const refreshUrl = launchTicket ? '/auth/refresh' : buildUrl(BACKEND_BASE_URL, '/auth/refresh');
+    response = await fetch(refreshUrl, {
       method: 'POST',
       credentials: 'include',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ cookie_session: true }),
+      body: JSON.stringify(launchTicket ? { launch_ticket: launchTicket } : { cookie_session: true }),
     });
   } catch {
     return null;

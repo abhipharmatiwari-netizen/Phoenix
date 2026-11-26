@@ -2,10 +2,9 @@
 
 > **Status:** ACTIVE LIVE RUNTIME FROM 2026-06-29 ONWARD.
 >
-> This runbook is the current operating reference for the Windows Docker Desktop
-> recovery deployment connected to Windows PostgreSQL 18 `phoenix` and exposed
-> through the Vultr sidecar/proxy path. It is not a permanent replacement for a
-> dedicated production host.
+> This runbook covers the Windows Docker Desktop LIVE deployment connected to
+> Windows PostgreSQL 18 `phoenix`. The dashboard is available on the Windows PC
+> through loopback.
 
 > **OCI restoration?** OCI VM material is historical/restoration-only after
 > 2026-06-29. Use [oci_live_deployment.md](oci_live_deployment.md) and
@@ -51,18 +50,14 @@ Validated state:
 
 - live stack containers: `phoenix-v9-web` healthy on `127.0.0.1:80`, and
   `phoenix-v9-backend` healthy;
-- public Vultr access is now handled by sidecar container
-  `phoenix-v9-vultr-tunnel`, which waits for nginx liveness
-  (`/nginx-health`) and owns the reverse SSH tunnel to `65.20.69.50`;
 - effective backend tuple: `APP_ENV=production`, `TRADE_MODE=LIVE`,
   `REQUIRE_LIVE_TRADE_MODE=true`, `CONTROL_PLANE_PG_DB=phoenix`,
   `CONTROL_PLANE_PG_USER=phoenix_app`, `BROKER_SECRET_BACKEND=postgres`,
   `SCHEMA_CHECK_MODE=strict`, `BROKER_SCHEMA_CHECK_MODE=strict`,
   `LEADER_LEASE_BACKEND=postgres`, and
   `LEADER_LEASE_ID=phoenix-live-single-stack`;
-- public `/health` is the login-path liveness check; public `/readyz` is the
-  trading-readiness check and can return HTTP 503 during an intentional risk
-  halt;
+- nginx `/health` is the login-path liveness check. Nginx `/readyz` is the
+  trading-readiness check and can return HTTP 503 during an intentional risk halt;
 - Postgres migrations were current with 27 `schema_migrations` records;
 - `phoenix_app` successfully counted every consolidated table: 36 `public`
   base tables plus 6 archived `legacy_phoneix` tables;
@@ -96,24 +91,38 @@ Final clean-start log evidence after the owner repair:
 - outbox recovery scanned zero unresolved active records;
 - `startup.runtime_ready` set the readiness latch with `recovery_status=ok`.
 
-The older PAPER/local validation stack that previously served
-`127.0.0.1:8080` and `127.0.0.1:18080` was removed after this validation.
-The LIVE-capable local replica is the only Phoenix stack expected to remain
-running, on `127.0.0.1:80`.
+## Local dashboard access
 
-Temporary public access for this local replica is handled by the Vultr reverse
-proxy runbook at [Vultr Reverse Proxy For Local Phoenix](vultr_reverse_proxy.md).
-That path keeps Phoenix and Postgres local, forwards only through the
-`phoenix-v9-vultr-tunnel` Docker sidecar to Vultr localhost, and uses HTTPS on
-`app.phoenixtechnosolutions.in` for UI login and live operations through the
-public endpoint.
+Open `http://localhost` on the Windows PC with the bundled manifest, or
+`http://localhost:8080` with the current PC-specific override. Keep nginx
+bound to `127.0.0.1` for either port. Use that same local URL for the release
+evidence and dashboard smoke checks.
+
+Phoenix connects outbound to Angel for broker APIs and market data. Broker
+callbacks from the internet cannot reach the loopback dashboard. The account
+runner uses outbound broker polling to sync orders and positions.
+
+### Open the dashboard with automatic sign-in
+
+Starting the stack with `start-docker-secretstore.cmd` opens the dashboard
+automatically after deployment checks pass. To open it when Phoenix is already
+running, double-click `open-local-dashboard.cmd` or run it from PowerShell.
+
+```powershell
+.\open-local-dashboard.cmd
+```
+
+The launcher requires local Docker access. It detects the dashboard port and
+opens the default browser signed in as the sole Phoenix administrator. Use
+`-Email <dashboard account email>` to select an existing account explicitly.
+The browser receives a one-use sign-in ticket that expires after 60 seconds.
+Subsequent visits to the same localhost origin restore a valid browser session.
+Signing out returns the browser to the sign-in screen.
 
 ## Scope
 
-This runbook covers only `docker-compose.live.single.yml` launched from a
-Windows PowerShell session, including the `vultr-tunnel` sidecar. It does not
-cover OCI, Cloud Run, legacy multi-file Compose profiles, Firestore-backed
-authority, or env-file secret sourcing.
+This runbook covers `docker-compose.live.single.yml` launched from a Windows
+PowerShell session.
 
 ### Secret boundary
 
@@ -126,11 +135,8 @@ This aligned bundle still includes a Windows PowerShell helper for convenience. 
 ## Files used by this runbook
 
 - [`../../docker-compose.live.single.yml`](../../docker-compose.live.single.yml)
-- [`../../docker/vultr-tunnel/Dockerfile`](../../docker/vultr-tunnel/Dockerfile)
-- [`../../scripts/ops/vultr_reverse_tunnel_entrypoint.sh`](../../scripts/ops/vultr_reverse_tunnel_entrypoint.sh)
 - [`../../start-docker-secretstore.ps1`](../../start-docker-secretstore.ps1)
 - [`update_broker_credentials.md`](update_broker_credentials.md)
-- [`vultr_reverse_proxy.md`](vultr_reverse_proxy.md)
 - [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md)
 
 ---
@@ -146,10 +152,7 @@ Before you start the bundled LIVE stack, all of the following must already be tr
 - The target broker account exists.
 - The target subscription / strategy config rows exist.
 - The target `broker_credentials` row exists for the chosen `broker_account_id`.
-- Port `80` is free on the host.
-- If public Vultr access is required, the SSH key exists at
-  `C:\Users\abhis\.ssh\phoenix_vultr_proxy_workspace_ed25519`, or
-  `VULTR_REVERSE_TUNNEL_SSH_KEY` points to the active key path.
+- The configured loopback port is free on the host. The bundled manifest uses port `80`.
 - The runtime can obtain bootstrap-only values `ADMIN_API_KEY`,
   `DEMO_AUTH_TOKEN_SECRET`, `CONTROL_PLANE_PG_PASSWORD`,
   `ANGEL_POSTBACK_TOKEN`, and `ADMIN_KILL_SWITCH_OVERRIDE` from your approved
@@ -173,7 +176,7 @@ The helper script expects the following Windows modules and secret names:
 - `ADMIN_API_KEY`
 - `DEMO_AUTH_TOKEN_SECRET`
 - `CONTROL_PLANE_PG_PASSWORD`
-- `ANGEL_POSTBACK_TOKEN` (§126 — required for Angel broker postback authentication; without it all Angel postbacks return HTTP 401 and the lifecycle service misses fill events)
+- `ANGEL_POSTBACK_TOKEN` for authorization on the broker callback route
 - `ADMIN_KILL_SWITCH_OVERRIDE` (file-mounted only; never export or log it)
 
 The helper also connects to Postgres before `docker compose up` and verifies /
@@ -325,7 +328,9 @@ This proves the backend container, not just the host shell, resolved the require
 docker compose -f .\docker-compose.live.single.yml exec backend sh -lc "env | egrep '^(TRADE_MODE|REQUIRE_LIVE_TRADE_MODE|ENABLE_MULTI_HUB|USE_HUB_ROUTER|DISABLE_STREAM_WORKER|BROKER_SECRET_BACKEND|CONTROL_PLANE_BACKEND|SWEEP_STATE_BACKEND|APP_RUNTIME_STARTUP_VALIDATE|SCHEMA_CHECK_MODE|BROKER_SCHEMA_CHECK_MODE|DASHBOARD_AUTH_DISABLED|DISABLE_CONTROL_TOWER_ROUTES|ORDER_ROUTER_ENFORCE_IDEMPOTENCY|ORDER_ROUTER_ENFORCE_GLOBAL_KILL_SWITCH|POSITION_OWNERSHIP_ENABLED|ENABLE_EOD_EXIT|RISK_STATE_PATH|ANGEL_POSTBACK_AUTH_MODE)='"
 ```
 
-`ANGEL_POSTBACK_AUTH_MODE` must resolve to `direct_broker` in LIVE. If it is absent or set to `disabled`, all Angel broker postbacks return HTTP 401 and the lifecycle service will not receive fill events from broker-initiated callbacks (§126).
+`ANGEL_POSTBACK_AUTH_MODE` must resolve to `direct_broker` in LIVE to
+protect the callback route. Local-only deployments rely on the account runner's
+outbound polling for broker events.
 
 ### 4. Stream-worker startup evidence
 
@@ -578,7 +583,7 @@ For each deployment, capture all of the following:
 - authenticated `/admin/health/summary` output
 - authenticated `/admin/release-evidence` output
 - `/health/summary` output
-- redacted public `/readyz` and `/health/summary` evidence
+- redacted nginx `/readyz` and `/health/summary` evidence
 - `/health/alerts` and `/health/mitigations` JSON evidence
 - blocked `/bff/health/summary`, `/bff/readyz`, and
   `/bff/dashboard/status` evidence

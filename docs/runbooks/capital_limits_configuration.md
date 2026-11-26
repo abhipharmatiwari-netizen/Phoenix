@@ -6,7 +6,7 @@ Configure `CAPITAL_LIMITS_JSON` and related margin controls without weakening LI
 
 ## Scope
 
-This guide applies to the active Docker Desktop/Vultr runtime documented in
+This guide applies to the local Docker Desktop runtime documented in
 [`docker_desktop_live_deployment.md`](docker_desktop_live_deployment.md). OCI VM
 examples are historical/restoration-only after 2026-06-29. This guide does not approve
 helper-derived generic limits for funded LIVE accounts, repo-stored secrets, or

@@ -6,11 +6,11 @@ This document defines the Phoenix control-flow, state-model, ownership, and
 reconciliation rules that production should satisfy. It is not, by itself, proof
 of what is deployed.
 
-For current operations during the OCI outage, the active runtime is the local
-Docker Desktop LIVE stack exposed through Vultr. The last verified OCI VM
+The active runtime is the Windows Docker Desktop LIVE stack with the dashboard
+published on loopback. The last verified OCI VM
 evidence remains the production VM baseline, but it is not proof that the
 unavailable VM is currently running. If this document, compose comments, or old
-runbooks conflict with the active local/Vultr evidence, the active evidence and
+runbooks conflict with the active Docker Desktop evidence, the active evidence and
 the dedicated runbooks win until OCI is restored or a new production target is
 approved.
 
@@ -18,36 +18,26 @@ Current VM evidence is captured in [docs/OCI_VM_RUNTIME.md](docs/OCI_VM_RUNTIME.
 The runtime glossary and operator-facing endpoint behavior index is
 [docs/ENCYCLOPEDIA.md](docs/ENCYCLOPEDIA.md).
 
-### 0.1 Active Local/Vultr Recovery Runtime
-
-Validated on 2026-06-29 IST:
+### 0.1 Active Windows Docker Desktop Runtime
 
 - Compose file: `docker-compose.live.single.yml`
 - Backend: `phoenix-v9-backend`, `APP_ENV=production`, `TRADE_MODE=LIVE`,
   `REQUIRE_LIVE_TRADE_MODE=true`
-- Web: `phoenix-v9-web`, healthy on local `127.0.0.1:80`
+- Web: `phoenix-v9-web` on `127.0.0.1:8080` on this PC. The base manifest
+  publishes `127.0.0.1:80`.
 - Database: Windows PostgreSQL 18 database `phoenix`, accessed by
   `phoenix_app`
 - Secret model: application secrets are mounted from local Docker secret files;
   broker credentials are stored in Postgres
-- Public endpoint: `https://app.phoenixtechnosolutions.in`
-- Public proxy: Vultr `phoenix-proxy` at `65.20.69.50`
-- Tunnel owner: Docker sidecar `phoenix-v9-vultr-tunnel`, which waits for
-  nginx liveness (`/nginx-health`) and opens
-  `ssh -R 127.0.0.1:18080:nginx:80 phoenixproxy@65.20.69.50`
-- Windows fallback: Scheduled Task `Phoenix Vultr Reverse Tunnel` is installed
-  but disabled to avoid racing the sidecar
-- HTTPS: Let's Encrypt certificate for `app.phoenixtechnosolutions.in`, expires
-  2026-09-26 18:16:46 UTC
-- Public health: `/health` and `/login` are reachable through the domain;
-  `/readyz` returns HTTP 200 only when trading readiness is green
+- Dashboard health: `/health` and `/login` are available over loopback.
+  `/readyz` returns HTTP 200 when trading readiness passes.
 - Strategy config: EMA20-only in the local control-plane state
 
 This local recovery runtime is LIVE-capable and must be treated with production
 safety discipline, but it is not a complete replacement for a dedicated VM or
 managed production hosting target. Docker Desktop startup, the local Windows
-machine, local Postgres, and the tunnel sidecar are now part of availability.
-Postgres must not be exposed to the internet.
+machine, and local Postgres are part of availability. Restrict PostgreSQL access
+to the local deployment.
 
 ### 0.2 Last Verified OCI VM Runtime
 
@@ -186,7 +176,7 @@ Phoenix runs in one of two mutually exclusive operating modes. Only one mode may
 | Control-plane credentials and secrets | Approved platform secret store in LIVE; Postgres is allowed for broker credentials | short-lived injected env/file mounts only | Repo files and long-lived plaintext env are forbidden for LIVE |
 | Hub routing table | Postgres (`CONTROL_PLANE_BACKEND=postgres`) | in-memory cache refreshed from Postgres | Firestore was a prior implementation; current LIVE stack uses Postgres exclusively. If `CONTROL_PLANE_BACKEND=firestore`, Google ADC credentials (`GOOGLE_APPLICATION_CREDENTIALS`) are required — see compose comment |
 
-Clarification: "current LIVE stack" in the matrix means the active local/Vultr
+Clarification: "current LIVE stack" in the matrix means the active local Docker Desktop
 recovery runtime in section 0.1 and, for OCI restoration, the last verified OCI
 VM runtime in section 0.2. Both documented LIVE paths use Postgres-exclusive
 authority. Firestore-capable code remains compatibility/reference only unless

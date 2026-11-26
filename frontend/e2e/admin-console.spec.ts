@@ -296,6 +296,54 @@ test('login page mobile landscape', async ({ page }) => {
   await expect(page.getByText('LIVE')).toBeVisible();
 });
 
+test('local dashboard launch signs in and the browser resumes the session on reload', async ({ page }) => {
+  await routeConsoleApis(page, { adminSummaryHits: 0 });
+  const ticket = '6'.repeat(64);
+  let launches = 0;
+  let restored = 0;
+
+  await page.route('**/auth/refresh', async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.launch_ticket) {
+      expect(body.launch_ticket).toBe(ticket);
+      expect(new URL(route.request().url()).hash).toBe('');
+      expect(launches).toBe(0);
+      launches++;
+    } else {
+      const cookie = await route.request().headerValue('cookie');
+      if (!cookie?.includes('phoenix_refresh_token=browser-session')) {
+        await route.fulfill({ status: 401, json: { detail: 'Invalid or expired refresh token' } });
+        return;
+      }
+      restored++;
+    }
+    await route.fulfill({
+      json: { token: unsignedJwt(), refresh_token: null, expires_in: 3600 },
+      headers: { 'Set-Cookie': 'phoenix_refresh_token=browser-session; Path=/; HttpOnly; Secure; SameSite=Strict' },
+    });
+  });
+  await page.route('**/auth/logout', (route) => route.fulfill({
+    json: { message: 'Logged out successfully' },
+    headers: { 'Set-Cookie': 'phoenix_refresh_token=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict' },
+  }));
+
+  await page.goto(`/login#launch=${ticket}`);
+  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+  expect(new URL(page.url()).hash).toBe('');
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+  expect(launches).toBe(1);
+  expect(restored).toBeGreaterThanOrEqual(1);
+
+  const logout = page.waitForResponse('**/auth/logout');
+  await page.getByRole('button', { name: 'Logout' }).click();
+  await logout;
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+  expect(launches).toBe(1);
+});
+
 test('overview page mobile uses authenticated admin summary', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const counters = { adminSummaryHits: 0 };

@@ -578,13 +578,13 @@ try {
     Write-Host "  PHASE 2 - Building Docker images" -ForegroundColor Cyan
     Write-Host "================================================================" -ForegroundColor Cyan
     $buildStart = Get-Date
-    Invoke-External -Description "Building Compose images (backend + nginx + vultr-tunnel)" `
-        -Command @("docker", "compose", "-f", $composeFile, "build", "backend", "nginx", "vultr-tunnel")
+    Invoke-External -Description "Building Compose images (backend + nginx)" `
+        -Command @("docker", "compose", "-f", $composeFile, "build", "backend", "nginx")
     $buildSecs = [int]((Get-Date) - $buildStart).TotalSeconds
     Write-Host "  Build completed in ${buildSecs}s" -ForegroundColor Green
 
     # -----------------------------------------------------------------------
-    # PHASE 3 - Start stack (migrator -> db-preflight -> backend -> nginx -> vultr-tunnel)
+    # PHASE 3 - Start stack (migrator -> db-preflight -> backend -> nginx)
     # --no-build: images were already built in Phase 2; skip duplicate build.
     # --force-recreate: ensures containers pick up new image + config hash.
     # -----------------------------------------------------------------------
@@ -592,7 +592,7 @@ try {
     Write-Host "================================================================" -ForegroundColor Cyan
     Write-Host "  PHASE 3 - Starting LIVE stack" -ForegroundColor Cyan
     Write-Host "================================================================" -ForegroundColor Cyan
-    Invoke-External -Description "Starting LIVE stack (migrator -> db-preflight -> backend -> nginx -> vultr-tunnel)" `
+    Invoke-External -Description "Starting LIVE stack (migrator -> db-preflight -> backend -> nginx)" `
         -Command @("docker", "compose", "-f", $composeFile, "up", "-d", "--no-build", "--force-recreate")
 
     Write-Host ""
@@ -821,6 +821,11 @@ try {
     Write-Host "  4. Confirm /readyz stays green through first 15 min of market open" -ForegroundColor Cyan
     Write-Host ""
     if ($LaunchedFromClick) {
+        try {
+            & (Join-Path $repoRoot "scripts\ops\open_local_dashboard.ps1")
+        } catch {
+            Write-Warning "Automatic dashboard sign-in was unavailable. Open http://localhost to sign in."
+        }
         Write-Host "  Press any key to close this window (stack continues running)..." -ForegroundColor DarkGray
         $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
     }

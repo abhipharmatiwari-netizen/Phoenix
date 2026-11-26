@@ -2,7 +2,7 @@
 
 > **Current runtime note:** verify the active backend `/readyz` and
 > `/health/summary` before relying on dashboard state. For the post-2026-06-29
-> Docker Desktop/Vultr runtime, use `phoenix-v9-backend`; `phoenix-oci-backend`
+> Docker Desktop runtime, use `phoenix-v9-backend`. `phoenix-oci-backend`
 > examples are historical/restoration-only. The dashboard is derived state;
 > Postgres and backend health are authority.
 
@@ -233,7 +233,7 @@ The Overview page consumes `/dashboard/status`, which mirrors
 and `readiness.http_status=503`. `/health` remains a liveness probe
 only; do not use it to decide whether live trading is ready.
 
-On the current Docker Desktop/Vultr runtime, public nginx `/health/summary` is
+On the local Docker Desktop runtime, nginx `/health/summary` is
 redacted. Schema Status, Tracked Accounts, and Watchdog cards should be
 interpreted from the logged-in dashboard's authenticated
 `/admin/health/summary` data or from backend-local `/health/summary`, not from
@@ -266,28 +266,27 @@ control-plane Postgres connection and retry the trip; the call will
 succeed when Postgres is reachable again.
 
 If the control plane is broken AND you must immediately stop trading,
-fall back to the existing CLI path documented in
-[`kill_switch.md`](kill_switch.md) or set `GLOBAL_KILL=1` in the OCI
-VM environment.
+fall back to the CLI path in [`kill_switch.md`](kill_switch.md).
 
 ## Verification from health endpoints
 
-After tripping you can confirm from a shell:
+After tripping, run these checks from Windows PowerShell. Use
+`http://127.0.0.1` with the bundled manifest or `http://127.0.0.1:8080` on the
+PC with the local port override.
 
-```bash
-# Current durable state across all scopes
-curl -H "X-Admin-Key: $ADMIN_KEY" https://$VM/admin/kill-switch/state
-
-# Recent kill-switch audit events
-curl -H "X-Admin-Key: $ADMIN_KEY" \
-  "https://$VM/admin/audit?resource_type=kill_switch&limit=20"
-
-# Operator-only health summary used by Overview/Safety internals
-curl -H "X-Admin-Key: $ADMIN_KEY" https://$VM/admin/health/summary
+```powershell
+$baseUrl = "http://127.0.0.1:8080"
+$adminHeaders = @{ "X-Admin-Key" = (Get-Secret -Name ADMIN_API_KEY -AsPlainText) }
+try {
+    Invoke-RestMethod -Uri "$baseUrl/admin/kill-switch/state" -Headers $adminHeaders
+    Invoke-RestMethod -Uri "$baseUrl/admin/audit?resource_type=kill_switch&limit=20" -Headers $adminHeaders
+    Invoke-RestMethod -Uri "$baseUrl/admin/health/summary" -Headers $adminHeaders
+} finally {
+    Remove-Variable adminHeaders
+}
 ```
 
-Both endpoints back the dashboard panel; running them from outside
-the dashboard validates that the UI and backend agree.
+Compare the responses with the state shown in the dashboard.
 
 ## Legacy Recovery Re-Trip Validation
 
@@ -296,31 +295,28 @@ the durable manager, legacy RiskManager bridge, broker/state-store
 positions, and readiness all agree before re-enabling strategy
 mutations.
 
-```bash
-# Durable + legacy kill-switch state. Check:
+```powershell
+# Verify the durable and legacy kill-switch state.
 # - active_count == 0
 # - legacy_kill_switch.active == false
 # - divergence.durable_global_active == false
 # - every legacy_kill_switch.registered_risk_managers[].active == false
-curl -fsS -H "X-Admin-Key: $ADMIN_KEY" \
-  https://$VM/admin/kill-switch/state | jq .
+$adminHeaders = @{ "X-Admin-Key" = (Get-Secret -Name ADMIN_API_KEY -AsPlainText) }
+try {
+    Invoke-RestMethod -Uri "$baseUrl/admin/kill-switch/state" -Headers $adminHeaders | ConvertTo-Json -Depth 20
+
+    # Confirm that the recovery event exists and that no later automatic trip occurred.
+    Invoke-RestMethod -Uri "$baseUrl/admin/audit?resource_type=kill_switch&limit=20" -Headers $adminHeaders | ConvertTo-Json -Depth 20
+} finally {
+    Remove-Variable adminHeaders
+}
 
 # Readiness must remain green after at least one position-sync interval.
 # Check ready=true, kill_switch_active_count=0, and divergence=false.
-curl -fsS -H "X-Admin-Key: $ADMIN_KEY" https://$VM/readyz | jq .
+docker exec phoenix-v9-backend curl -fsS http://localhost:8080/readyz
 
-# Confirm the legacy risk state file the runtime is using and its contents.
-# The active Docker Desktop/Vultr backend is phoenix-v9-backend; OCI container
-# names in older evidence are historical/restoration-only.
-docker exec phoenix-v9-backend sh -lc \
-  'printf "RISK_STATE_PATH=%s\n" "${RISK_STATE_PATH:-}"; \
-   python -c "from app.core.risk_manager import _resolve_risk_state_path; print(_resolve_risk_state_path())"; \
-   cat "${RISK_STATE_PATH:-/opt/phoenix/state/risk_positions.json}"'
-
-# Recent kill-switch audit evidence. Confirm the recovery/clear event is
-# present and no later risk_manager_auto kill_switch.trip event reappeared.
-curl -fsS -H "X-Admin-Key: $ADMIN_KEY" \
-  "https://$VM/admin/audit?resource_type=kill_switch&limit=20" | jq .
+# Confirm the legacy risk state file selected by the runtime and inspect it locally.
+docker exec phoenix-v9-backend python -c "from pathlib import Path; from app.core.risk_manager import _resolve_risk_state_path; path = Path(_resolve_risk_state_path()); print(path); print(path.read_text())"
 ```
 
 The `/admin/kill-switch/state` payload now includes

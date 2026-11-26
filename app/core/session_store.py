@@ -8,15 +8,19 @@ Design:
 - Every issued access token includes a `jti` (JWT ID) claim.
 - Revoked JTIs are stored in a thread-safe in-memory set AND optionally
   persisted to Postgres (table: revoked_tokens) when available.
-- Refresh tokens are single-use, rotated on every use, and stored in
-  Postgres (table: refresh_tokens).
+- Refresh tokens rotate on each use. LIVE uses PostgreSQL as the only store.
+- Local dashboard tickets share the table and use separate keys.
 - The in-memory set is the fast-path check; Postgres is the durable store
   consulted on restart.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import re
+import secrets
 import threading
 import time
 from typing import Optional
@@ -35,6 +39,8 @@ _REFRESH_TOKENS: dict[str, dict] = {}  # token -> {user_id, email, role, exp}
 _REFRESH_LOCK = threading.Lock()
 
 _REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60  # 7 days
+_LOCAL_DASHBOARD_TICKET_TTL = 60
+_LOCAL_DASHBOARD_TICKET_PREFIX = "local-dashboard:"
 
 
 def _try_postgres_revoke(jti: str, expires_at: int) -> None:
@@ -139,76 +145,98 @@ def issue_refresh_token(
     """Issue a single-use refresh token. Returns (token, expires_at)."""
     token = uuid4().hex + uuid4().hex
     expires_at = int(time.time()) + _REFRESH_TOKEN_TTL
-    with _REFRESH_LOCK:
-        _REFRESH_TOKENS[token] = {
-            "user_id": user_id,
-            "email": email,
-            "role": role,
-            "exp": expires_at,
-        }
-    _try_postgres_refresh_insert(token, user_id, email, role, expires_at)
+    try:
+        _insert_postgres_refresh(token, user_id, email, role, expires_at)
+    except Exception:
+        if _require_postgres_refresh():
+            raise
+        logger.debug("Postgres refresh token storage unavailable", exc_info=True)
+        with _REFRESH_LOCK:
+            _REFRESH_TOKENS[token] = {
+                "user_id": user_id,
+                "email": email,
+                "role": role,
+                "exp": expires_at,
+            }
     return token, expires_at
 
 
 def consume_refresh_token(token: str) -> Optional[dict]:
     """Consume a refresh token (single-use). Returns payload or None if invalid/expired."""
-    now = int(time.time())
-    with _REFRESH_LOCK:
-        data = _REFRESH_TOKENS.pop(token, None)
-    if data is None:
-        # Try Postgres
-        data = _try_postgres_consume_refresh(token)
-    if data is None:
+    if token.startswith(_LOCAL_DASHBOARD_TICKET_PREFIX):
         return None
-    if data.get("exp", 0) <= now:
-        return None
-    return data
-
-
-def _try_postgres_refresh_insert(
-    token: str, user_id: str, email: str, role: str, expires_at: int
-) -> None:
+    if not _require_postgres_refresh():
+        with _REFRESH_LOCK:
+            data = _REFRESH_TOKENS.pop(token, None)
+        if data is not None:
+            return data if data["exp"] > int(time.time()) else None
     try:
-        from app.data.postgres import connect_with_retry, get_control_plane_dsn
-        dsn = get_control_plane_dsn()
-        with connect_with_retry(dsn, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO refresh_tokens
-                        (token, user_id, email, role, expires_at, used)
-                    VALUES (%s, %s, %s, %s, TO_TIMESTAMP(%s), FALSE)
-                    """,
-                    (token, user_id, email, role, expires_at),
-                )
+        return _consume_postgres_refresh(token)
     except Exception:
-        logger.debug("Postgres refresh token insert unavailable", exc_info=True)
-
-
-def _try_postgres_consume_refresh(token: str) -> Optional[dict]:
-    try:
-        from psycopg.rows import dict_row  # type: ignore
-        from app.data.postgres import connect_with_retry, get_control_plane_dsn
-        dsn = get_control_plane_dsn()
-        with connect_with_retry(dsn, autocommit=True) as conn:
-            with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(
-                    """
-                    UPDATE refresh_tokens
-                    SET used = TRUE, used_at = NOW()
-                    WHERE token = %s AND used = FALSE AND expires_at > NOW()
-                    RETURNING user_id, email, role,
-                              EXTRACT(EPOCH FROM expires_at)::BIGINT AS exp
-                    """,
-                    (token,),
-                )
-                row = cur.fetchone()
-        if row:
-            return dict(row)
-        return None
-    except Exception:
+        if _require_postgres_refresh():
+            raise
         logger.debug("Postgres refresh token consume unavailable", exc_info=True)
         return None
+
+
+def _require_postgres_refresh() -> bool:
+    return os.getenv("TRADE_MODE", "").strip().upper() == "LIVE"
+
+
+def _local_dashboard_ticket_key(ticket: str) -> str:
+    return _LOCAL_DASHBOARD_TICKET_PREFIX + hashlib.sha256(ticket.encode("ascii")).hexdigest()
+
+
+def issue_local_dashboard_ticket(*, user_id: str, email: str, role: str) -> str:
+    """Create a short-lived browser handoff using PostgreSQL as its only store."""
+    ticket = secrets.token_hex(32)
+    expires_at = int(time.time()) + _LOCAL_DASHBOARD_TICKET_TTL
+    _insert_postgres_refresh(_local_dashboard_ticket_key(ticket), user_id, email, role, expires_at)
+    return ticket
+
+
+def consume_local_dashboard_ticket(ticket: str) -> Optional[dict]:
+    if not re.fullmatch(r"[a-f0-9]{64}", ticket):
+        return None
+    return _consume_postgres_refresh(_local_dashboard_ticket_key(ticket))
+
+
+def _insert_postgres_refresh(
+    token: str, user_id: str, email: str, role: str, expires_at: int
+) -> None:
+    from app.data.postgres import connect_with_retry, get_control_plane_dsn
+
+    dsn = get_control_plane_dsn()
+    with connect_with_retry(dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO refresh_tokens
+                    (token, user_id, email, role, expires_at, used)
+                VALUES (%s, %s, %s, %s, TO_TIMESTAMP(%s), FALSE)
+                """,
+                (token, user_id, email, role, expires_at),
+            )
+
+
+def _consume_postgres_refresh(token: str) -> Optional[dict]:
+    from psycopg.rows import dict_row  # type: ignore
+    from app.data.postgres import connect_with_retry, get_control_plane_dsn
+
+    dsn = get_control_plane_dsn()
+    with connect_with_retry(dsn, autocommit=True) as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                UPDATE refresh_tokens
+                SET used = TRUE, used_at = NOW()
+                WHERE token = %s AND used = FALSE AND expires_at > NOW()
+                RETURNING user_id, email, role,
+                          EXTRACT(EPOCH FROM expires_at)::BIGINT AS exp
+                """,
+                (token,),
+            )
+            return cur.fetchone()
 
 
 __all__ = [

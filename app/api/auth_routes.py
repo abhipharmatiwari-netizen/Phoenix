@@ -12,6 +12,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -79,6 +80,26 @@ class LoginResponse(BaseModel):
 
 
 _REFRESH_COOKIE_NAME = "phoenix_refresh_token"
+_LOCAL_DASHBOARD_ORIGIN = re.compile(r"http://(?P<host>localhost|127\.0\.0\.1)(?::[0-9]{1,5})?")
+
+
+def local_dashboard_login_enabled() -> bool:
+    return os.getenv("PHOENIX_LOCAL_DASHBOARD_LOGIN", "").strip().lower() == "true"
+
+
+def _require_local_dashboard_origin(request: Request) -> None:
+    if not local_dashboard_login_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Local dashboard login is disabled")
+    origin = request.headers.get("origin", "")
+    allowed_origins = {value.strip() for value in os.getenv("CORS_ORIGINS", "").split(",")}
+    match = _LOCAL_DASHBOARD_ORIGIN.fullmatch(origin)
+    if (
+        not match
+        or origin not in allowed_origins
+        or request.url.hostname != match["host"]
+        or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Local dashboard origin required")
 
 
 def _cookie_secure_default() -> bool:
@@ -507,19 +528,22 @@ async def refresh_access_token(
 ) -> dict:
     """Exchange a refresh token for a new access token (PHX-SEC-005)."""
     body = body or {}
-    refresh_token = str(
-        body.get("refresh_token")
-        or request.cookies.get(_REFRESH_COOKIE_NAME)
-        or ""
-    ).strip()
-    if not refresh_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="refresh_token is required",
-        )
+    launch = "launch_ticket" in body
+    if launch:
+        _require_local_dashboard_origin(request)
+        refresh_token = str(body["launch_ticket"] or "")
+    else:
+        refresh_token = str(
+            body.get("refresh_token") or request.cookies.get(_REFRESH_COOKIE_NAME) or ""
+        ).strip()
+        if not refresh_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="refresh_token is required",
+            )
     try:
-        from app.core.session_store import consume_refresh_token
-        data = consume_refresh_token(refresh_token)
+        from app.core.session_store import consume_local_dashboard_ticket, consume_refresh_token
+        data = consume_local_dashboard_ticket(refresh_token) if launch else consume_refresh_token(refresh_token)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -549,11 +573,13 @@ async def refresh_access_token(
         role=role.value,
     )
     cookie_session = (
-        bool(request.cookies.get(_REFRESH_COOKIE_NAME))
+        launch
+        or bool(request.cookies.get(_REFRESH_COOKIE_NAME))
         or bool(body.get("cookie_session"))
     )
     if cookie_session:
         _set_refresh_cookie(response, new_refresh)
+    response.headers["Cache-Control"] = "no-store"
     logger.info("Token refreshed for user: %s", user["email"])
     return {
         "token": new_token,

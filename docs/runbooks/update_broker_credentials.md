@@ -1,7 +1,7 @@
 # Update Broker Credentials in PostgreSQL
 
 **Applies to:** deployments using Postgres `broker_credentials`. As of
-2026-06-29, the active deployment is local Docker Desktop/Vultr; OCI examples
+2026-06-29, the active deployment is local Docker Desktop. OCI examples
 below are historical/restoration-only.
 
 Current production database access is through the Windows PostgreSQL 18

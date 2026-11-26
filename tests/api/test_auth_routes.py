@@ -225,6 +225,80 @@ def test_refresh_accepts_cookie_session_without_body_token(auth_client, monkeypa
     assert "phoenix_refresh_token=" in response.headers.get("set-cookie", "")
 
 
+def test_local_dashboard_handoff_is_loopback_only_and_preserves_account_role(auth_client, monkeypatch):
+    from app.core import session_store
+
+    client, users = auth_client
+    users["operator@example.com"] = {
+        "id": "existing-operator",
+        "email": "operator@example.com",
+        "name": "Operator",
+        "role": Role.OPERATOR,
+    }
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:8080")
+    monkeypatch.delenv("PHOENIX_LOCAL_DASHBOARD_LOGIN", raising=False)
+    ticket = "6" * 64
+    grants = {session_store._local_dashboard_ticket_key(ticket): {"user_id": "existing-operator"}}
+    monkeypatch.setattr(session_store, "_consume_postgres_refresh", lambda key: grants.pop(key, None))
+    monkeypatch.setattr(session_store, "issue_refresh_token", lambda **_: ("browser-session", 0))
+    url = "http://localhost:8080/auth/refresh"
+    same_origin = {"Origin": "http://localhost:8080", "Sec-Fetch-Site": "same-origin"}
+    body = {"launch_ticket": ticket}
+
+    assert client.post(url, json=body, headers=same_origin).status_code == 404
+    monkeypatch.setenv("PHOENIX_LOCAL_DASHBOARD_LOGIN", "true")
+    assert client.post(url, json=body).status_code == 403
+    assert client.post(url, json=body, headers={"Origin": "http://localhost:9999"}).status_code == 403
+    assert client.post(url, json=body, headers={**same_origin, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post(url, json={"refresh_token": next(iter(grants))}).status_code == 401
+    assert client.post(url, json=body, headers={**same_origin, "Host": "remote.example.com"}).status_code == 403
+
+    response = client.post(url, json=body, headers=same_origin)
+    assert response.status_code == 200
+    assert response.json()["refresh_token"] is None
+    assert "phoenix_refresh_token=browser-session" in response.headers["set-cookie"]
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert "Secure" in response.headers["set-cookie"]
+    assert response.headers["cache-control"] == "no-store"
+    profile = client.get("/auth/me", headers=_auth_header(response.json()["token"]))
+    assert profile.json()["id"] == "existing-operator"
+    assert profile.json()["role"] == "operator"
+    assert client.post(url, json=body, headers=same_origin).status_code == 401
+
+
+def test_local_dashboard_ticket_expires_and_live_refresh_uses_only_postgres(monkeypatch):
+    from app.core import session_store
+
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    monkeypatch.setattr(session_store.time, "time", lambda: 1000)
+    inserts = []
+    monkeypatch.setattr(session_store, "_insert_postgres_refresh", lambda *args: inserts.append(args))
+    account = {"user_id": "user-1", "email": "operator@example.com", "role": "operator"}
+
+    ticket = session_store.issue_local_dashboard_ticket(**account)
+    ticket_key, _, _, _, expires = inserts.pop()
+    assert ticket_key == session_store._local_dashboard_ticket_key(ticket)
+    assert ticket not in ticket_key
+    assert expires == 1060
+    assert ticket_key not in session_store._REFRESH_TOKENS
+
+    refresh, _ = session_store.issue_refresh_token(**account)
+    assert refresh not in session_store._REFRESH_TOKENS
+
+    def db_offline(*_args):
+        raise ConnectionError("PostgreSQL unavailable")
+
+    monkeypatch.setattr(session_store, "_insert_postgres_refresh", db_offline)
+    monkeypatch.setattr(session_store, "_consume_postgres_refresh", db_offline)
+    with pytest.raises(ConnectionError):
+        session_store.issue_local_dashboard_ticket(**account)
+    with pytest.raises(ConnectionError):
+        session_store.issue_refresh_token(**account)
+    with pytest.raises(ConnectionError):
+        session_store.consume_refresh_token(refresh)
+
+
 
 def test_me_rejects_invalid_token(auth_client):
     client, _users_db = auth_client
