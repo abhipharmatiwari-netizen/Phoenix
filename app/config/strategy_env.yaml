@@ -359,21 +359,23 @@ strategies:
     instruments:
       - "BANKNIFTY_IDX"
     params:
-      ema_period: 20
-      timeframe_seconds: 300
-      require_rsi_falling: true
+      ema_period: 8
+      timeframe_seconds: 60
+      min_atr: 25.0
+      require_rsi_falling: false
       use_adx_filter: false
       adx_period: 14
       min_adx: 18.0
       require_bearish_di: true
       min_di_spread: 0.0
-      square_off_time: "15:00"
-      sl_pct: 0.20
-      tp_pct: 0.30
+      first_entry_time: "10:00"
+      square_off_time: "14:30"
+      sl_pct: 0.30
+      tp_pct: 0.45
       trail_buffer_pct: 0.08
-      trail_trigger_pct: 0.12
+      trail_trigger_pct: 0.25
       dynamic_policy:
-        enabled: true
+        enabled: false
         policy_id: "ema20_banknifty_v1"
         freeze_on_entry: true
         hold_bars: 3
