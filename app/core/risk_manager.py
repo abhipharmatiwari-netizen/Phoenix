@@ -3108,7 +3108,7 @@ class RiskManager:
                 )
             except (TypeError, ValueError):
                 return None
-            if net_open_qty != 0 or control_open_qty != 0:
+            if getattr(snapshot, "open_positions", None) or net_open_qty or control_open_qty:
                 return None
 
         get_realized = getattr(pnl_engine, "get_display_realized_pnl_account", None)

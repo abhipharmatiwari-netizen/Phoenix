@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 from typing import Any, Dict, List, Optional, Protocol
 
 from app.brokers.positions_types import PositionsFetchResult
@@ -96,6 +97,17 @@ class OrderResponse:
     execution_mode: Optional[str] = None
     virtual: Optional[bool] = None
     details: Optional[Dict[str, Any]] = None
+
+
+def reported_order_fees(response: OrderResponse) -> float:
+    details = getattr(response, "details", None)
+    if not isinstance(details, dict):
+        return 0.0
+    try:
+        fees = float(details.get("fees") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return fees if isfinite(fees) and fees >= 0 else 0.0
 
 
 @dataclass

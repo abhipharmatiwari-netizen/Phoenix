@@ -30,6 +30,7 @@ Phase 1:
 from __future__ import annotations
 
 from datetime import datetime, date, timezone
+from threading import RLock
 from typing import Optional, Any
 import logging
 import os
@@ -38,7 +39,14 @@ from zoneinfo import ZoneInfo
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.clock import IClock, SystemClock
 from app.config.settings import get_settings
-from app.pnl.types import PnLSnapshot, PnLSnapshotKey, TradeEvent, TradeOpenEvent, TradeCloseEvent
+from app.pnl.types import (
+    OpenPositionBasis,
+    PnLSnapshot,
+    PnLSnapshotKey,
+    TradeEvent,
+    TradeOpenEvent,
+    TradeCloseEvent,
+)
 from app.data.bq_persister import insert_daily_pnl_snapshot
 from app.pnl.state_store import (
     InMemoryPnLStateStore,
@@ -83,6 +91,7 @@ class PnLEngine:
     ) -> None:
         self._state_store: PnLStateStore = state_store or InMemoryPnLStateStore()
         self._clock: IClock = clock or SystemClock()
+        self._fill_lock = RLock()
         tz_name = "UTC"
         try:
             tz_name = str(get_settings().default_time_zone or "UTC")
@@ -108,6 +117,7 @@ class PnLEngine:
             snap.freshness_source = "day_init"
             return True
         if snap.session_date != today:
+            snap.cash_flow = 0.0
             snap.realized_pnl = 0.0
             snap.unrealized_pnl = 0.0
             snap.gross_exposure = 0.0
@@ -211,16 +221,8 @@ class PnLEngine:
         tenant_id: TenantId,
         broker_account_id: BrokerAccountId,
     ) -> float:
-        """Return the total realized PnL for the current IST session.
-
-        Reads directly from the state store so that Postgres-backed stores
-        return the persisted value even immediately after a restart (§75).
-        """
-        snaps = self._state_store.list_account_snapshots(
-            tenant_id=tenant_id,
-            broker_account_id=broker_account_id,
-        )
-        return float(sum(s.realized_pnl or 0.0 for s in snaps))
+        """Return the total realized P&L for the current session."""
+        return float(self.get_current_realized_pnl(tenant_id, broker_account_id) or 0.0)
 
     # Persist a snapshot to BigQuery for reporting.
     def _persist_snapshot(self, snap: PnLSnapshot) -> None:
@@ -252,90 +254,66 @@ class PnLEngine:
             )
 
     # Consume a trade event and update realized PnL.
-    def on_trade(self, event: TradeEvent) -> None:
-        """Consume a trade event and update the cash-flow realized PnL ledger.
-
-        The ledger uses signed cash flows: sells add proceeds (positive), buys
-        subtract cost (negative).  This correctly nets to actual realized P&L
-        once a position is fully closed.  For open positions the ledger includes
-        the sale proceeds of the open leg, which overstates realized P&L until
-        the round-trip completes.
-
-        net_open_qty / open_avg_price are maintained alongside so that callers
-        can compute the corrected display realized P&L:
-            display_realized = realized_pnl + net_open_qty * open_avg_price
-        (subtracts the open-position contribution from the cash-flow ledger).
-        """
-        snap = self._get_or_create_snapshot(
-            event.tenant_id,
-            event.broker_account_id,
-            event.strategy_id,
-        )
-        self._reset_if_new_day(snap, event.trade_time)
-
-        # Cash-flow ledger (unchanged — risk engine depends on this).
-        snap.realized_pnl -= event.qty * event.price
-        snap.realized_pnl -= event.fees
-
-        # Update open-position tracker so display_realized can be corrected.
-        self._update_open_position(snap, event.qty, event.price)
-
-        snap.as_of = event.trade_time
-        snap.freshness_updated_at = event.trade_time
-        snap.freshness_source = "trade"
-        self._state_store.upsert_snapshot(snap)
-
-        # Persist to BigQuery in real-time
+    def on_trade(self, event: TradeEvent) -> float:
+        """Book cash flow separately and realize P&L on matched closing units."""
+        if not event.qty:
+            return 0.0
+        with self._fill_lock:
+            snap = self._find_manual_close_basis(event) if event.match_account_position else None
+            snap = snap or self._get_or_create_snapshot(
+                event.tenant_id, event.broker_account_id, event.strategy_id
+            )
+            self._reset_if_new_day(snap, event.trade_time)
+            snap.cash_flow -= event.qty * event.price + event.fees
+            realized_before = snap.realized_pnl
+            self._apply_fill_to_basis(snap, event)
+            realized = snap.realized_pnl - realized_before
+            snap.as_of = event.trade_time
+            snap.freshness_updated_at = event.trade_time
+            snap.freshness_source = "trade"
+            self._state_store.upsert_snapshot(snap)
         self._persist_snapshot(snap)
+        return realized
+
+    def _find_manual_close_basis(self, event: TradeEvent) -> PnLSnapshot | None:
+        snapshots = self._state_store.list_account_snapshots(
+            tenant_id=event.tenant_id, broker_account_id=event.broker_account_id
+        )
+        matches = [snap for snap in snapshots if event.position_key in snap.open_positions]
+        if len(matches) != 1:
+            return None
+        position = matches[0].open_positions[event.position_key]
+        if position.qty * event.qty < 0 and abs(event.qty) <= abs(position.qty):
+            return matches[0]
+        return None
 
     @staticmethod
-    def _update_open_position(snap: "PnLSnapshot", qty: int, price: float) -> None:
-        """Maintain net_open_qty and open_avg_price for the display correction."""
-        prev = snap.net_open_qty
-        new_net = prev + qty
-
-        if prev == 0:
-            snap.net_open_qty = qty
-            snap.open_avg_price = price if qty != 0 else 0.0
-        elif (prev > 0 and qty > 0) or (prev < 0 and qty < 0):
-            # Increasing in the same direction: update weighted average price.
-            abs_new = abs(new_net)
-            snap.open_avg_price = (
-                (abs(prev) * snap.open_avg_price + abs(qty) * price) / abs_new
-                if abs_new > 0 else 0.0
-            )
-            snap.net_open_qty = new_net
-        else:
-            # Opposite direction: partial close or full reversal.
-            snap.net_open_qty = new_net
-            if new_net == 0:
-                snap.open_avg_price = 0.0
-            elif (prev > 0 and qty < 0 and abs(qty) > abs(prev)) or \
-                 (prev < 0 and qty > 0 and abs(qty) > abs(prev)):
-                # Reversal: new position opens in opposite direction at current price.
-                snap.open_avg_price = price
-            # else: partial close, existing avg_price still applies to the remainder.
-
-    def restore_open_position(
-        self,
-        tenant_id: TenantId,
-        broker_account_id: BrokerAccountId,
-        strategy_id: StrategyId,
-        net_open_qty: int,
-        open_avg_price: float,
-    ) -> None:
-        """Restore ephemeral open-position state from internal_position_records on startup.
-
-        Called once per active position during hub startup so that the display
-        correction (display_realized = realized_pnl + net_open_qty * open_avg_price)
-        gives the right value even for positions opened in a prior container lifetime.
-        Not persisted to DB — derived from internal_position_records each restart.
-        """
-        snap = self._get_snapshot(tenant_id, broker_account_id, strategy_id)
-        if snap is None:
+    def _apply_fill_to_basis(snap: PnLSnapshot, event: TradeEvent) -> None:
+        key = event.position_key
+        position = snap.open_positions.get(key)
+        # Buy fees add to unit cost and sell fees reduce unit proceeds. This
+        # allocates both opening and closing fees to the units actually closed.
+        price = event.price + event.fees / event.qty
+        if position is None:
+            snap.open_positions[key] = OpenPositionBasis(event.qty, price)
             return
-        snap.net_open_qty = int(net_open_qty)
-        snap.open_avg_price = float(open_avg_price)
+
+        net_qty = position.qty + event.qty
+        if position.qty * event.qty > 0:
+            basis = (position.qty * position.average_price + event.qty * price) / net_qty
+            snap.open_positions[key] = OpenPositionBasis(net_qty, basis)
+            return
+
+        closed_qty = min(abs(position.qty), abs(event.qty))
+        unit_pnl = (price - position.average_price) if position.qty > 0 else (
+            position.average_price - price
+        )
+        snap.realized_pnl += unit_pnl * closed_qty
+        if net_qty == 0:
+            del snap.open_positions[key]
+        else:
+            basis = position.average_price if net_qty * position.qty > 0 else price
+            snap.open_positions[key] = OpenPositionBasis(net_qty, basis)
 
     def get_display_realized_pnl(
         self,
@@ -343,19 +321,7 @@ class PnLEngine:
         broker_account_id: BrokerAccountId,
         strategy_id: StrategyId,
     ) -> Optional[float]:
-        """Return realized PnL corrected for open position contributions.
-
-        The cash-flow ledger (realized_pnl) books sell proceeds even for open
-        shorts, inflating realized_pnl until the round-trip completes.  This
-        method subtracts the open-position contribution so the displayed value
-        reflects only truly locked-in P&L from fully closed trades.
-        """
-        snap = self._get_snapshot(tenant_id, broker_account_id, strategy_id)
-        if snap is None:
-            return None
-        if self._reset_if_new_day(snap, self._clock.now_utc()):
-            self._state_store.upsert_snapshot(snap)
-        return float(snap.realized_pnl) + float(snap.net_open_qty) * float(snap.open_avg_price)
+        return self.get_current_realized_pnl(tenant_id, broker_account_id, strategy_id)
 
     # Update unrealized PnL and exposure for a snapshot.
     def update_unrealized_and_exposure(
@@ -461,15 +427,16 @@ class PnLEngine:
         broker_account_id: BrokerAccountId,
         strategy_id: StrategyId,
     ) -> Optional[PnLSnapshot]:
-        snap = self._state_store.get_snapshot(
-            tenant_id=tenant_id,
-            broker_account_id=broker_account_id,
-            strategy_id=strategy_id,
-        )
-        if snap is not None:
-            if self._reset_if_new_day(snap, self._clock.now_utc()):
-                self._state_store.upsert_snapshot(snap)
-        return snap
+        with self._fill_lock:
+            snap = self._state_store.get_snapshot(
+                tenant_id=tenant_id,
+                broker_account_id=broker_account_id,
+                strategy_id=strategy_id,
+            )
+            if snap is not None:
+                if self._reset_if_new_day(snap, self._clock.now_utc()):
+                    self._state_store.upsert_snapshot(snap)
+            return snap
 
     # Return strategy_ids that have snapshots for this account (excludes bootstrap seed).
     def list_account_strategies(
@@ -493,28 +460,15 @@ class PnLEngine:
             seen.append(sid)
         return seen
 
-    # Account-level display-corrected realized PnL: sums per-strategy display_realized
-    # so cash-flow contributions of open positions are removed from each strategy's
-    # realized number before aggregation. Mirrors get_display_realized_pnl but
-    # account-scoped.
     def get_display_realized_pnl_account(
         self,
         tenant_id: TenantId,
         broker_account_id: BrokerAccountId,
     ) -> float:
-        snaps = self._state_store.list_account_snapshots(
+        return self.get_session_realized_pnl(
             tenant_id=tenant_id,
             broker_account_id=broker_account_id,
         )
-        now = self._clock.now_utc()
-        total = 0.0
-        for snap in snaps:
-            if self._reset_if_new_day(snap, now):
-                self._state_store.upsert_snapshot(snap)
-            total += float(snap.realized_pnl or 0.0) + float(snap.net_open_qty or 0) * float(
-                snap.open_avg_price or 0.0
-            )
-        return total
 
     def _list_scoped_snapshots(
         self,
@@ -525,15 +479,16 @@ class PnLEngine:
         if strategy_id is not None:
             snap = self.get_snapshot(tenant_id, broker_account_id, strategy_id)
             return [snap] if snap is not None else []
-        snaps = self._state_store.list_account_snapshots(
-            tenant_id=tenant_id,
-            broker_account_id=broker_account_id,
-        )
-        now = self._clock.now_utc()
-        for snap in snaps:
-            if self._reset_if_new_day(snap, now):
-                self._state_store.upsert_snapshot(snap)
-        return snaps
+        with self._fill_lock:
+            snaps = self._state_store.list_account_snapshots(
+                tenant_id=tenant_id,
+                broker_account_id=broker_account_id,
+            )
+            now = self._clock.now_utc()
+            for snap in snaps:
+                if self._reset_if_new_day(snap, now):
+                    self._state_store.upsert_snapshot(snap)
+            return snaps
 
     def _warn_if_mark_snapshot_stale(
         self,
@@ -827,29 +782,31 @@ class PnLEngine:
 
     def on_open_position(self, event: "TradeOpenEvent") -> None:
         """Record opening short-option leg for control PnL. Does NOT touch realized_pnl."""
-        snap = self._get_or_create_snapshot(event.tenant_id, event.broker_account_id, event.strategy_id)
-        self._reset_if_new_day(snap, event.trade_time or datetime.now(timezone.utc))
-        snap.control_open_premium += float(event.entry_price) * int(event.qty) * int(event.lot_size or 1)
-        snap.control_open_qty += int(event.qty)
-        snap.freshness_source = "open_position"
-        self._state_store.upsert_snapshot(snap)
+        with self._fill_lock:
+            snap = self._get_or_create_snapshot(event.tenant_id, event.broker_account_id, event.strategy_id)
+            self._reset_if_new_day(snap, event.trade_time or datetime.now(timezone.utc))
+            snap.control_open_premium += float(event.entry_price) * int(event.qty) * int(event.lot_size or 1)
+            snap.control_open_qty += int(event.qty)
+            snap.freshness_source = "open_position"
+            self._state_store.upsert_snapshot(snap)
 
     def on_close_position(self, event: "TradeCloseEvent") -> None:
         """Record economic close. Computes control_realized_pnl. Does NOT touch realized_pnl."""
-        snap = self._get_or_create_snapshot(event.tenant_id, event.broker_account_id, event.strategy_id)
-        self._reset_if_new_day(snap, event.trade_time or datetime.now(timezone.utc))
-        if snap.control_open_qty <= 0:
-            logger.warning("on_close_position: no tracked open position for %s/%s/%s",
-                           event.tenant_id, event.broker_account_id, event.strategy_id)
-            return
-        qty = min(int(event.qty), snap.control_open_qty)
-        avg_entry = snap.control_open_premium / snap.control_open_qty
-        lot_size = int(event.lot_size or 1)
-        snap.control_realized_pnl += (avg_entry - float(event.exit_price)) * qty * lot_size
-        snap.control_open_premium = max(0.0, snap.control_open_premium - avg_entry * qty * lot_size)
-        snap.control_open_qty = max(0, snap.control_open_qty - qty)
-        snap.freshness_source = "close_position"
-        self._state_store.upsert_snapshot(snap)
+        with self._fill_lock:
+            snap = self._get_or_create_snapshot(event.tenant_id, event.broker_account_id, event.strategy_id)
+            self._reset_if_new_day(snap, event.trade_time or datetime.now(timezone.utc))
+            if snap.control_open_qty <= 0:
+                logger.warning("on_close_position: no tracked open position for %s/%s/%s",
+                               event.tenant_id, event.broker_account_id, event.strategy_id)
+                return
+            qty = min(int(event.qty), snap.control_open_qty)
+            avg_entry = snap.control_open_premium / snap.control_open_qty
+            lot_size = int(event.lot_size or 1)
+            snap.control_realized_pnl += (avg_entry - float(event.exit_price)) * qty * lot_size
+            snap.control_open_premium = max(0.0, snap.control_open_premium - avg_entry * qty * lot_size)
+            snap.control_open_qty = max(0, snap.control_open_qty - qty)
+            snap.freshness_source = "close_position"
+            self._state_store.upsert_snapshot(snap)
 
     def update_control_open_pnl(
         self,
@@ -860,15 +817,16 @@ class PnLEngine:
         as_of: Optional[datetime] = None,
     ) -> None:
         """Refresh control_open_pnl from current LTP for open short positions."""
-        snap = self._get_or_create_snapshot(tenant_id, broker_account_id, strategy_id)
-        now = as_of or datetime.now(timezone.utc)
-        self._reset_if_new_day(snap, now)
-        if snap.control_open_qty <= 0:
-            snap.control_open_pnl = 0.0
-        else:
-            avg_entry = snap.control_open_premium / snap.control_open_qty
-            snap.control_open_pnl = (avg_entry - float(current_ltp)) * snap.control_open_qty
-        self._state_store.upsert_snapshot(snap)
+        with self._fill_lock:
+            snap = self._get_or_create_snapshot(tenant_id, broker_account_id, strategy_id)
+            now = as_of or datetime.now(timezone.utc)
+            self._reset_if_new_day(snap, now)
+            if snap.control_open_qty <= 0:
+                snap.control_open_pnl = 0.0
+            else:
+                avg_entry = snap.control_open_premium / snap.control_open_qty
+                snap.control_open_pnl = (avg_entry - float(current_ltp)) * snap.control_open_qty
+            self._state_store.upsert_snapshot(snap)
 
     def get_control_total_pnl(
         self,

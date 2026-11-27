@@ -2,6 +2,8 @@
 Comprehensive tests for profit sweeping functionality.
 """
 
+from dataclasses import replace
+from datetime import datetime, timezone
 import pytest
 from unittest.mock import patch
 
@@ -120,6 +122,12 @@ class TestProfitConfigGeneration:
         assert config.daily_target is None
 
 
+def _book_closed_trade(engine, closing_fill):
+    now = datetime.now(timezone.utc)
+    engine.on_trade(replace(closing_fill, qty=1, price=100.0, fees=0.0, trade_time=now))
+    engine.on_trade(replace(closing_fill, price=closing_fill.price + 100.0, trade_time=now))
+
+
 class TestSweepDecision:
     """Tests for profit sweep decision logic."""
 
@@ -182,7 +190,7 @@ class TestSweepDecision:
         
         assert decision.should_sweep is False
         assert decision.reason == "below_target"
-        assert decision.current_total_pnl == 10000.0
+        assert decision.current_total_pnl == 0.0
         assert decision.target == 50000.0
 
     @patch('app.pnl.profit_engine.get_settings')
@@ -203,7 +211,7 @@ class TestSweepDecision:
             trade_time=None,
             fees=0.0,
         )
-        pnl_engine.on_trade(trade_event)
+        _book_closed_trade(pnl_engine, trade_event)
         
         decision = profit_engine.check_should_sweep(
             tenant_id=sample_ids["tenant_id"],
@@ -235,7 +243,7 @@ class TestSweepDecision:
             trade_time=None,
             fees=500.0,
         )
-        pnl_engine.on_trade(trade_event)
+        _book_closed_trade(pnl_engine, trade_event)
         
         decision = profit_engine.check_should_sweep(
             tenant_id=sample_ids["tenant_id"],
@@ -271,7 +279,7 @@ class TestProfitSweepPaperMode:
             trade_time=None,
             fees=0.0,
         )
-        pnl_engine.on_trade(trade_event)
+        _book_closed_trade(pnl_engine, trade_event)
         
         # Check paper mode sweep decision
         decision = profit_engine.check_should_sweep(
@@ -309,7 +317,7 @@ class TestMultipleAccountProfit:
             trade_time=None,
             fees=0.0,
         )
-        pnl_engine.on_trade(trade1)
+        _book_closed_trade(pnl_engine, trade1)
         
         # Add profit to account 2
         trade2 = TradeEvent(
@@ -322,7 +330,7 @@ class TestMultipleAccountProfit:
             trade_time=None,
             fees=0.0,
         )
-        pnl_engine.on_trade(trade2)
+        _book_closed_trade(pnl_engine, trade2)
         
         # Check decisions
         decision1 = profit_engine.check_should_sweep(
@@ -369,7 +377,7 @@ class TestProfitDecisionDetails:
             trade_time=None,
             fees=1000.0,
         )
-        pnl_engine.on_trade(trade)
+        _book_closed_trade(pnl_engine, trade)
         
         decision = profit_engine.check_should_sweep(
             tenant_id=sample_ids["tenant_id"],

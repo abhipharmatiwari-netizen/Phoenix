@@ -780,10 +780,12 @@ class ProfitSweepEngine:
                     _account_snaps = self.pnl_engine._state_store.list_account_snapshots(
                         tenant_id=tenant_id, broker_account_id=broker_account_id
                     ) if hasattr(self.pnl_engine, "_state_store") else []
-                    _open_premium = float(sum(
-                        getattr(s, "control_open_premium", 0.0) or 0.0
-                        for s in _account_snaps
-                    ))
+                    _open_premium = sum(
+                        -position.qty * position.average_price
+                        for snapshot in _account_snaps
+                        for position in snapshot.open_positions.values()
+                        if position.qty < 0
+                    )
                 except Exception:
                     _open_premium = 0.0
                 if _open_premium <= 0.0:
@@ -802,17 +804,9 @@ class ProfitSweepEngine:
                 if is_paper and getattr(self.settings, "profit_daily_target_paper", None):
                     daily_target = getattr(self.settings, "profit_daily_target_paper")
 
-            _control_pnl = self.pnl_engine.get_control_total_pnl(
+            total_pnl = self.pnl_engine.get_current_realized_pnl(
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
-            )
-            total_pnl = (
-                _control_pnl
-                if _control_pnl is not None
-                else self.pnl_engine.get_current_total_pnl(
-                    tenant_id=tenant_id,
-                    broker_account_id=broker_account_id,
-                )
             )
             if total_pnl is None:
                 continue
@@ -1019,18 +1013,9 @@ class ProfitSweepEngine:
                 )
                 continue
             
-            # Get current PnL — prefer control PnL (excludes entry premium distortion)
-            _control_pnl = self.pnl_engine.get_control_total_pnl(
+            total_pnl = self.pnl_engine.get_current_total_pnl(
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
-            )
-            total_pnl = (
-                _control_pnl
-                if _control_pnl is not None
-                else self.pnl_engine.get_current_total_pnl(
-                    tenant_id=tenant_id,
-                    broker_account_id=broker_account_id,
-                )
             )
 
             if total_pnl is None or total_pnl < multiple_target:

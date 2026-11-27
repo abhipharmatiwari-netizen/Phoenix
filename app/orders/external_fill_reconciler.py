@@ -106,6 +106,7 @@ class _OrderProbe:
     filled_qty: int
     price: Optional[float]
     trade_time: datetime
+    product_type: Optional[str]
 
 
 def _extract_probe(order: Any) -> Optional[_OrderProbe]:
@@ -150,6 +151,7 @@ def _extract_probe(order: Any) -> Optional[_OrderProbe]:
         filled_qty=filled_qty,
         price=price,
         trade_time=_parse_dt(_field(order, "updated_at") or _field(order, "trade_time")),
+        product_type=_field(order, "product_type") or _field(order, "producttype"),
     )
 
 
@@ -219,7 +221,7 @@ class ExternalFillReconciler:
         )
 
         ingested = 0
-        for probe in probes:
+        for probe in sorted(probes, key=lambda fill: fill.trade_time):
             if probe.broker_order_id in phoenix_ids:
                 continue
             try:
@@ -244,7 +246,7 @@ class ExternalFillReconciler:
 
             signed_qty = probe.filled_qty if probe.side == "BUY" else -probe.filled_qty
             try:
-                self.pnl_engine.on_trade(
+                realized_pnl = self.pnl_engine.on_trade(
                     TradeEvent(
                         tenant_id=tenant_id,
                         broker_account_id=broker_account_id,
@@ -254,6 +256,8 @@ class ExternalFillReconciler:
                         price=probe.price or 0.0,
                         trade_time=probe.trade_time,
                         fees=0.0,
+                        product_type=probe.product_type,
+                        match_account_position=True,
                     )
                 )
             except Exception:
@@ -275,7 +279,7 @@ class ExternalFillReconciler:
                     qty=probe.filled_qty,
                     price=probe.price or 0.0,
                     trade_time=probe.trade_time,
-                    realized_pnl=None,
+                    realized_pnl=realized_pnl,
                     fees=None,
                     entry_price=None,
                     exit_price=None,

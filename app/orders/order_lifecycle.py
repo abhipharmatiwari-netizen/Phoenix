@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from app.brokers.base import OrderRequest, OrderResponse, OrderStatus, Position, ProductType
+from app.brokers.base import (
+    OrderRequest, OrderResponse, OrderStatus, Position, ProductType, reported_order_fees,
+)
 from app.core.clock import IClock, SystemClock
 from app.core.feature_flags import load_stability_feature_flags
 from app.core.identifiers import (
@@ -1687,6 +1689,7 @@ class OrderLifecycleService:
                 else str(response.status or "")
             ),
             lifecycle_state=lifecycle_state,
+            fees=reported_order_fees(response),
         )
 
     def _process_order_status(
@@ -1918,6 +1921,7 @@ class OrderLifecycleService:
         transition_source: str,
         terminal_status: str,
         lifecycle_state: OrderLifecycleState,
+        fees: float = 0.0,
     ) -> None:
         broker_order_id = ctx.broker_order_id
         order_key = self._order_key(ctx.broker_account_id, broker_order_id)
@@ -2039,7 +2043,7 @@ class OrderLifecycleService:
                 if fill_realized_pnl is not None
                 else 0.0
             ),
-            fees=0.0,
+            fees=fees,
             entry_price=None,
             exit_price=None,
             entry_time=None,
@@ -2110,7 +2114,8 @@ class OrderLifecycleService:
                         qty=signed_qty,
                         price=price,
                         trade_time=trade_time,
-                        fees=0.0,
+                        fees=fees,
+                        product_type=ctx.product_type,
                     )
                 )
             except Exception:

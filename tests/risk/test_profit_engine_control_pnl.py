@@ -1,12 +1,4 @@
-"""Tests for ProfitEngine using control_pnl for order entry check (#86, #87).
-
-Verifies that:
-- ProfitEngine.check_order_allowed() prefers get_control_total_pnl() over
-  get_current_total_pnl() to prevent the short-option SELL premium from
-  prematurely arming the profit lock (issue #86).
-- The reason string is factually correct when the lock is active from a
-  historical peak but current total_pnl < target (issue #87).
-"""
+"""Verify the daily profit guard evaluates realized P&L."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -32,11 +24,11 @@ def _settings(**overrides):
     return SimpleNamespace(**defaults)
 
 
-def _mock_pnl_engine(*, cash_total: float, control_total):
+def _mock_pnl_engine(*, marked_total: float, realized):
     """Return a mock PnLEngine with preset cash and control PnL values."""
     eng = MagicMock()
-    eng.get_current_total_pnl.return_value = cash_total
-    eng.get_control_total_pnl.return_value = control_total
+    eng.get_current_total_pnl.return_value = marked_total
+    eng.get_session_realized_pnl.return_value = realized
     return eng
 
 
@@ -44,7 +36,7 @@ def _mock_pnl_engine(*, cash_total: float, control_total):
 # Issue #86: profit lock must NOT fire on SELL entry fill alone
 # ---------------------------------------------------------------------------
 
-def test_profit_check_uses_control_pnl_not_cash_pnl():
+def test_profit_check_ignores_open_premium():
     """When control_pnl is available, check_order_allowed uses it instead of cash ledger.
 
     Scenario: SELL 65 NIFTY CE @ 202.75 → cash PnL = +13,178 (premium received).
@@ -52,8 +44,8 @@ def test_profit_check_uses_control_pnl_not_cash_pnl():
     Expected: entry ALLOWED because control_pnl (0) < target (5000).
     """
     pnl_engine = _mock_pnl_engine(
-        cash_total=13_178.75,   # inflated by SELL fill (the bug scenario)
-        control_total=0.0,      # no economic close yet
+        marked_total=13_178.75,   # inflated by SELL fill (the bug scenario)
+        realized=0.0,      # no economic close yet
     )
     engine = ProfitEngine(pnl_engine=pnl_engine)
 
@@ -70,9 +62,9 @@ def test_profit_check_uses_control_pnl_not_cash_pnl():
     )
 
 
-def test_profit_check_allows_entry_when_control_pnl_below_target():
+def test_profit_check_allows_entry_when_realized_pnl_is_below_target():
     """control_pnl=962 < target=5000 → entry allowed."""
-    pnl_engine = _mock_pnl_engine(cash_total=962.0, control_total=962.0)
+    pnl_engine = _mock_pnl_engine(marked_total=962.0, realized=962.0)
     engine = ProfitEngine(pnl_engine=pnl_engine)
 
     with patch("app.risk.profit_engine.get_settings", return_value=_settings()):
@@ -86,9 +78,9 @@ def test_profit_check_allows_entry_when_control_pnl_below_target():
     assert result.allowed is True, f"Unexpected block: {result.reason}"
 
 
-def test_profit_check_blocks_when_control_pnl_exceeds_target():
+def test_profit_check_blocks_when_realized_pnl_exceeds_target():
     """When real economic profit (control_pnl) exceeds target, new entries are blocked."""
-    pnl_engine = _mock_pnl_engine(cash_total=6000.0, control_total=6000.0)
+    pnl_engine = _mock_pnl_engine(marked_total=6000.0, realized=6000.0)
     engine = ProfitEngine(pnl_engine=pnl_engine)
 
     with patch("app.risk.profit_engine.get_settings", return_value=_settings()):
@@ -102,9 +94,8 @@ def test_profit_check_blocks_when_control_pnl_exceeds_target():
     assert result.allowed is False, "Expected block when control_pnl=6000 >= target=5000"
 
 
-def test_profit_check_falls_back_to_cash_when_no_control_data():
-    """When get_control_total_pnl returns None (no short-option data), fall back to cash ledger."""
-    pnl_engine = _mock_pnl_engine(cash_total=700.0, control_total=None)
+def test_profit_check_ignores_unrealized_pnl_above_target():
+    pnl_engine = _mock_pnl_engine(marked_total=9000.0, realized=0.0)
     engine = ProfitEngine(pnl_engine=pnl_engine)
 
     with patch("app.risk.profit_engine.get_settings", return_value=_settings()):
@@ -115,11 +106,8 @@ def test_profit_check_falls_back_to_cash_when_no_control_data():
                 strategy_id=StrategyId("ema20_strategy"),
             )
 
-    assert result.allowed is True, (
-        f"Cash fallback: 700 < 5000 should be allowed. Got: {result.reason}"
-    )
-    # Verify cash path was consulted when control returned None
-    pnl_engine.get_current_total_pnl.assert_called_once()
+    assert result.allowed is True
+    pnl_engine.get_current_total_pnl.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +133,7 @@ def test_reason_string_correct_when_lock_active_from_historical_peak(monkeypatch
     mock_lock = MagicMock(spec=ProfitLockManager)
     mock_lock.evaluate.return_value = fake_decision
 
-    pnl_engine = _mock_pnl_engine(cash_total=1280.5, control_total=962.0)
+    pnl_engine = _mock_pnl_engine(marked_total=1280.5, realized=962.0)
     engine = ProfitEngine(pnl_engine=pnl_engine, profit_lock_manager=mock_lock)
 
     with patch("app.risk.profit_engine.get_settings", return_value=_settings()):

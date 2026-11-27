@@ -11,6 +11,7 @@ Pins the contract that:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import List
 
@@ -22,6 +23,8 @@ from app.orders.external_fill_reconciler import (
     ExternalFillReconciler,
 )
 from app.orders.trade_processed_store import InMemoryProcessedTradeStore
+from app.pnl.pnl_engine import PnLEngine
+from app.pnl.types import TradeEvent
 
 
 # ---- helpers ----------------------------------------------------------
@@ -113,6 +116,30 @@ def test_external_fill_is_ingested_once(monkeypatch):
     assert ev.strategy_id == EXTERNAL_FILL_STRATEGY_ID
     assert len(pg_inserts) == 1
     assert pg_inserts[0]["execution_mode"] == "EXTERNAL"
+
+
+def test_external_buyback_realizes_existing_strategy_short(monkeypatch):
+    pnl = PnLEngine()
+    now = datetime.now(timezone.utc)
+    symbol = "TEST_CE"
+    pnl.on_trade(TradeEvent("tenant-1", "A1", "ema20_strategy", symbol, -100, 150.0, now))
+    reconciler = ExternalFillReconciler(pnl, InMemoryProcessedTradeStore())
+    _patch_outbox(monkeypatch, phoenix_placed_ids=[])
+    fills = []
+    _patch_pg_insert(monkeypatch, fills)
+
+    count = reconciler.reconcile_orders(
+        tenant_id="tenant-1",
+        broker_account_id="A1",
+        orders=[_mk_order(order_id="MANUAL", side="BUY", qty=40, price=125.0,
+                          symbol=symbol, updated_at=now.isoformat())],
+    )
+
+    snap = pnl.get_snapshot("tenant-1", "A1", "ema20_strategy")
+    assert count == 1
+    assert snap.realized_pnl == 1000.0
+    assert snap.open_positions[symbol].qty == -60
+    assert fills[0]["realized_pnl"] == 1000.0
 
 
 def test_external_fill_is_idempotent_across_calls(monkeypatch):

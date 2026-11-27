@@ -74,23 +74,25 @@ def make_runner():
 
 
 @pytest.mark.asyncio
-async def test_premium_pct_mode_arms_sweep_when_target_crossed():
-    """
-    premium_pct=0.25, open_premium=11765 → target=2941.25
-    control_pnl=3042 → exceeds target → sweep fires.
-    """
+async def test_premium_pct_mode_arms_sweep_when_realized_target_crossed():
+    """The percentage target is based on open premium and compared with realized profit."""
     store = InMemoryPnLStateStore()
     engine_pnl = PnLEngine(state_store=store)
 
-    from app.pnl.types import TradeOpenEvent
+    from app.pnl.types import TradeEvent
     from datetime import datetime, timezone
-    ev = TradeOpenEvent(
+    ev = TradeEvent(
         tenant_id="t1", broker_account_id="A1", strategy_id="strat1",
-        symbol="NIFTY28APR2624300CE", qty=65, entry_price=181.0, lot_size=1,
+        symbol="NIFTY28APR2624300CE", qty=-65, price=181.0,
         trade_time=datetime.now(timezone.utc),
     )
-    engine_pnl.on_open_position(ev)
-    engine_pnl.update_control_open_pnl("t1", "A1", "strat1", current_ltp=134.0)
+    engine_pnl.on_trade(ev)
+    engine_pnl.update_unrealized_and_exposure("t1", "A1", "strat1", 3055.0, 11765.0)
+
+    # A prior completed trade realized 3055 without changing the open short.
+    from dataclasses import replace
+    engine_pnl.on_trade(replace(ev, symbol="OTHER_CE"))
+    engine_pnl.on_trade(replace(ev, symbol="OTHER_CE", qty=65, price=134.0))
 
     settings = make_mock_settings(
         target_mode="premium_pct",
@@ -103,27 +105,27 @@ async def test_premium_pct_mode_arms_sweep_when_target_crossed():
     await sweep_engine.maybe_sweep_simple([runner])
 
     # open_premium = 65 * 181 = 11765; target = 11765 * 0.25 = 2941.25
-    # control_pnl = (181 - 134) * 65 = 3055 > 2941.25 → fires
+    # realized_pnl = (181 - 134) * 65 = 3055 > 2941.25 → fires
     fs.record_sweep.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_absolute_mode_does_not_arm_when_control_pnl_below_5000():
+async def test_absolute_mode_does_not_arm_when_realized_pnl_below_5000():
     """
-    absolute target=5000, control_pnl=3042 → does NOT arm sweep.
+    absolute target=5000, realized_pnl=3042 → does NOT arm sweep.
     """
     store = InMemoryPnLStateStore()
     engine_pnl = PnLEngine(state_store=store)
 
-    from app.pnl.types import TradeOpenEvent
+    from app.pnl.types import TradeEvent
     from datetime import datetime, timezone
-    ev = TradeOpenEvent(
+    ev = TradeEvent(
         tenant_id="t1", broker_account_id="A1", strategy_id="strat1",
-        symbol="NIFTY28APR2624300CE", qty=65, entry_price=181.0, lot_size=1,
+        symbol="NIFTY28APR2624300CE", qty=-65, price=181.0,
         trade_time=datetime.now(timezone.utc),
     )
-    engine_pnl.on_open_position(ev)
-    engine_pnl.update_control_open_pnl("t1", "A1", "strat1", current_ltp=134.0)
+    engine_pnl.on_trade(ev)
+    engine_pnl.update_unrealized_and_exposure("t1", "A1", "strat1", 3055.0, 11765.0)
 
     settings = make_mock_settings(target_mode="absolute", daily_target=5000.0)
     sweep_engine, fs = make_sweep_engine(settings, engine_pnl)
@@ -131,7 +133,7 @@ async def test_absolute_mode_does_not_arm_when_control_pnl_below_5000():
 
     await sweep_engine.maybe_sweep_simple([runner])
 
-    # control_pnl ≈ 3055 < 5000 → NOT armed
+    # realized_pnl ≈ 3055 < 5000 → NOT armed
     fs.record_sweep.assert_not_called()
 
 
@@ -140,7 +142,7 @@ async def test_premium_pct_skips_when_no_open_premium():
     """When no open premium is tracked, premium_pct mode skips (no false triggers)."""
     store = InMemoryPnLStateStore()
     engine_pnl = PnLEngine(state_store=store)
-    # No on_open_position called → control_open_premium = 0
+    # No open short fills → control_open_premium = 0
 
     settings = make_mock_settings(target_mode="premium_pct", daily_target=None, premium_pct=0.25)
     sweep_engine, fs = make_sweep_engine(settings, engine_pnl)

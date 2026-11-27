@@ -76,50 +76,14 @@ def make_runner(tenant_id="t1", account_id="A1"):
 
 
 @pytest.mark.asyncio
-async def test_sweep_uses_control_pnl_when_available(make_sweep_engine):
-    """When control PnL > target, sweep fires even if cash PnL < target."""
+@pytest.mark.parametrize(("realized_pnl", "expected_sweep"), [(6000.0, True), (0.0, False), (None, False)])
+async def test_daily_sweep_uses_realized_pnl(make_sweep_engine, realized_pnl, expected_sweep):
     pnl_engine = MagicMock()
-    # Cash PnL is low (entry premium distorts it)
-    pnl_engine.get_current_total_pnl = MagicMock(return_value=11765.0)
-    # Control PnL reflects true economic profit = 6000 > target 5000
-    pnl_engine.get_control_total_pnl = MagicMock(return_value=6000.0)
+    pnl_engine.get_current_total_pnl.return_value = 11765.0
+    pnl_engine.get_current_realized_pnl.return_value = realized_pnl
+    engine, store = make_sweep_engine(pnl_engine)
 
-    engine, fs = make_sweep_engine(pnl_engine)
-    runner = make_runner()
+    await engine.maybe_sweep_simple([make_runner()])
 
-    await engine.maybe_sweep_simple([runner])
-
-    # Control PnL was used and exceeded target → sweep should execute
-    fs.record_sweep.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_sweep_falls_back_to_cash_pnl_when_no_control_data(make_sweep_engine):
-    """When get_control_total_pnl returns None, sweep falls back to cash PnL."""
-    pnl_engine = MagicMock()
-    pnl_engine.get_current_total_pnl = MagicMock(return_value=6000.0)
-    pnl_engine.get_control_total_pnl = MagicMock(return_value=None)
-
-    engine, fs = make_sweep_engine(pnl_engine)
-    runner = make_runner()
-
-    await engine.maybe_sweep_simple([runner])
-
-    # Fallback to cash PnL (6000 > 5000 target) → sweep fires
-    fs.record_sweep.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_sweep_does_not_fire_when_control_pnl_below_target(make_sweep_engine):
-    """When control PnL is below target, sweep does NOT fire."""
-    pnl_engine = MagicMock()
-    pnl_engine.get_current_total_pnl = MagicMock(return_value=11765.0)
-    # Control PnL only 3042 < 5000 target → no sweep
-    pnl_engine.get_control_total_pnl = MagicMock(return_value=3042.0)
-
-    engine, fs = make_sweep_engine(pnl_engine)
-    runner = make_runner()
-
-    await engine.maybe_sweep_simple([runner])
-
-    fs.record_sweep.assert_not_called()
+    assert store.record_sweep.called is expected_sweep
+    pnl_engine.get_current_total_pnl.assert_not_called()

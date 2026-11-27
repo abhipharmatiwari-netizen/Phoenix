@@ -4,7 +4,7 @@ PnL-related data types for the multi-tenant hub.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, date
 from typing import Any, Optional
 
@@ -27,6 +27,14 @@ class TradeEvent:
     price: float
     trade_time: datetime
     fees: float = 0.0
+    product_type: str | None = None
+    match_account_position: bool = False
+
+    @property
+    def position_key(self) -> str:
+        symbol = self.symbol.strip().upper()
+        product = (self.product_type or "INTRADAY").strip().upper()
+        return symbol if product == "INTRADAY" else f"{symbol}:{product}"
 
 
 # Key used to identify a unique PnL snapshot.
@@ -35,6 +43,12 @@ class PnLSnapshotKey:
     tenant_id: TenantId
     broker_account_id: BrokerAccountId
     strategy_id: StrategyId
+
+
+@dataclass(frozen=True)
+class OpenPositionBasis:
+    qty: int  # Signed broker units.
+    average_price: float  # Includes the allocated opening fees.
 
 
 # Snapshot of realized/unrealized PnL for a key.
@@ -53,14 +67,8 @@ class PnLSnapshot:
     control_open_pnl: float = 0.0          # MTM on open positions
     control_open_premium: float = 0.0      # sum of entry premiums (open legs)
     control_open_qty: int = 0              # open short-option leg units
-    # Position-tracking fields (ephemeral — not persisted to DB, restored from
-    # internal_position_records on startup).  Used to compute display_realized_pnl
-    # which corrects the cash-flow realized_pnl for open positions: the cash-flow
-    # ledger books SELL proceeds as positive even before a short is covered, so
-    # display_realized = realized_pnl + net_open_qty * open_avg_price cancels the
-    # open contribution and shows only locked-in P&L from fully closed trades.
-    net_open_qty: int = 0                  # signed net open qty (+long, -short)
-    open_avg_price: float = 0.0            # weighted average entry price of open position
+    cash_flow: float = 0.0
+    open_positions: dict[str, OpenPositionBasis] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,7 @@ __all__ = [
     "TradeEvent",
     "PnLSnapshot",
     "PnLSnapshotKey",
+    "OpenPositionBasis",
     "TradeOpenEvent",
     "TradeCloseEvent",
 ]

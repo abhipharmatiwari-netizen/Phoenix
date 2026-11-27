@@ -41,7 +41,7 @@ def mock_settings():
 def mock_pnl_engine():
     """Create mock PnL engine."""
     engine = MagicMock()
-    engine.get_current_total_pnl = MagicMock(return_value=2000)
+    engine.get_current_realized_pnl = MagicMock(return_value=2000)
     # Return None so sweep falls back to cash PnL (no control data in these tests)
     engine.get_control_total_pnl = MagicMock(return_value=None)
     return engine
@@ -152,7 +152,7 @@ class TestSimpleSweepStrategy:
         position.product_type = ProductType.INTRADAY
         
         sweep_engine.state_store.get_positions = MagicMock(return_value=[position])
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=2000)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=2000)
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=True)
         
         # Execute
@@ -180,7 +180,7 @@ class TestSimpleSweepStrategy:
 
         sweep_engine.state_store.get_positions = MagicMock(return_value=[position])
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=True)
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(
             side_effect=[2200, 1950]
         )
 
@@ -211,7 +211,7 @@ class TestSimpleSweepStrategy:
 
         sweep_engine.state_store.get_positions = MagicMock(return_value=[position])
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=False)
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=2100)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=2100)
 
         await sweep_engine.maybe_sweep_simple([runner])
 
@@ -235,7 +235,7 @@ class TestSimpleSweepStrategy:
         runner.broker_account_id = BrokerAccountId("account_1")
         runner.runtime_mode = "LIVE"
         
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=500)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=500)
         
         await sweep_engine.maybe_sweep_simple([runner])
         
@@ -289,7 +289,7 @@ class TestSimpleSweepStrategy:
         
         sweep_engine.state_store.get_positions = MagicMock(return_value=[position])
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=False)
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=2100)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=2100)
         
         # First call
         await sweep_engine.maybe_sweep_simple([runner])
@@ -313,7 +313,7 @@ class TestSimpleSweepStrategy:
         
         sweep_engine.state_store.get_positions = MagicMock(return_value=[])
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=False)
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=2100)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=2100)
         
         await sweep_engine.maybe_sweep_simple([runner])
         
@@ -348,7 +348,7 @@ class TestSimpleSweepStrategy:
         
         sweep_engine.state_store.get_positions = MagicMock(return_value=[long_position, short_position])
         sweep_engine.state_store.get_strategy_signal_valid = MagicMock(return_value=False)
-        sweep_engine.pnl_engine.get_current_total_pnl = MagicMock(return_value=2100)
+        sweep_engine.pnl_engine.get_current_realized_pnl = MagicMock(return_value=2100)
         
         await sweep_engine.maybe_sweep_simple([runner])
 

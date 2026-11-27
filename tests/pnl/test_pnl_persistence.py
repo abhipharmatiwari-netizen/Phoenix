@@ -32,8 +32,8 @@ def sample_trade_event():
     )
 
 
-def test_on_trade_updates_realized_pnl(pnl_engine, sample_trade_event):
-    """Test that on_trade correctly updates realized PnL."""
+def test_opening_fill_records_cash_flow_with_zero_realized_pnl(pnl_engine, sample_trade_event):
+    """An opening fill only changes cash flow and position basis."""
     pnl_engine.on_trade(sample_trade_event)
     
     snapshot = pnl_engine.get_snapshot(
@@ -43,8 +43,8 @@ def test_on_trade_updates_realized_pnl(pnl_engine, sample_trade_event):
     )
     
     assert snapshot is not None
-    # Realized PnL = -(qty * price) - fees = -(1 * 100) - 5 = -105
-    assert snapshot.realized_pnl == -105.0
+    assert snapshot.realized_pnl == 0.0
+    assert snapshot.cash_flow == -105.0
     assert snapshot.as_of == sample_trade_event.trade_time
 
 
@@ -61,7 +61,7 @@ def test_on_trade_persists_to_bigquery(mock_insert, pnl_engine, sample_trade_eve
     assert call_args["tenant_id"] == "tenant-001"
     assert call_args["broker_account_id"] == "account-001"
     assert call_args["strategy_id"] == "strategy-001"
-    assert call_args["realized_pnl"] == -105.0
+    assert call_args["realized_pnl"] == 0.0
     assert "timestamp" in call_args
     assert "date" in call_args
 
@@ -103,7 +103,8 @@ def test_persistence_handles_errors_gracefully(mock_insert, pnl_engine, sample_t
         sample_trade_event.strategy_id,
     )
     assert snapshot is not None
-    assert snapshot.realized_pnl == -105.0
+    assert snapshot.realized_pnl == 0.0
+    assert snapshot.cash_flow == -105.0
 
 
 @patch('app.pnl.pnl_engine.insert_daily_pnl_snapshot')

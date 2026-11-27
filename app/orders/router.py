@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from app.brokers.base import OrderPurpose, OrderRequest, OrderResponse
+from app.brokers.base import OrderPurpose, OrderRequest, OrderResponse, reported_order_fees
 from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
 from app.core.clock import IClock, SystemClock
@@ -1122,27 +1122,17 @@ class OrderRouter:
                     qty=signed_qty,
                     price=price,
                     trade_time=trade_time,
-                    fees=0.0,
+                    fees=reported_order_fees(response),
+                    product_type=order_req.product_type.value,
                 )
-                pnl_before = self._pnl_engine.get_current_realized_pnl(
-                    tenant_id=tenant_id,
-                    broker_account_id=broker_account_id,
-                    strategy_id=None,
-                )
-                self._pnl_engine.on_trade(event)
+                trade_pnl_delta = self._pnl_engine.on_trade(event)
                 # RISK-5.4: Feed trade result into circuit breaker for loss-streak tracking.
-                if self._circuit_breaker is not None and signed_qty < 0:
-                    # Only count closing trades (exits) for loss-streak detection.
-                    pnl_after = self._pnl_engine.get_current_realized_pnl(
-                        tenant_id=tenant_id,
-                        broker_account_id=broker_account_id,
-                        strategy_id=None,
-                    )
-                    if pnl_before is not None and pnl_after is not None:
-                        trade_pnl_delta = float(pnl_after) - float(pnl_before)
-                        self._circuit_breaker.record_trade_result(
-                            is_loss=trade_pnl_delta < 0
-                        )
+                if (
+                    self._circuit_breaker is not None
+                    and order_req.is_exit_order
+                    and isinstance(trade_pnl_delta, (int, float))
+                ):
+                    self._circuit_breaker.record_trade_result(is_loss=trade_pnl_delta < 0)
 
             self._position_ownership_store.apply_fill(
                 tenant_id=tenant_id,

@@ -123,7 +123,7 @@ def test_realized_pnl_read_does_not_log_stale_mark_warning(monkeypatch, caplog):
             strategy_id=strategy_id,
         )
 
-    assert realized == pytest.approx(-105.0)
+    assert realized == pytest.approx(0.0)
     assert "realized PnL read" not in caplog.text
 
 
@@ -198,7 +198,7 @@ def test_broker_sync_refreshes_total_pnl_freshness_for_existing_strategy(monkeyp
         broker_account_id=broker_account_id,
         strategy_id=strategy_id,
     )
-    assert total == pytest.approx(-105.0)
+    assert total == pytest.approx(0.0)
     assert snapshot is not None
     assert snapshot.unrealized_pnl == pytest.approx(0.0)
     assert snapshot.freshness_source == "broker_sync"
@@ -329,7 +329,7 @@ def test_account_total_uses_seed_snapshot_without_double_counting_strategy_marks
         broker_account_id=broker_account_id,
     )
 
-    assert total == pytest.approx(-65.0)
+    assert total == pytest.approx(40.0)
 
 
 def test_account_total_returns_none_for_broker_sync_stale_mark(monkeypatch, caplog):
