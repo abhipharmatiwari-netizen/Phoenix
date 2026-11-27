@@ -24,9 +24,34 @@ except Exception:  # pragma: no cover - optional in lightweight test environment
 from app.config.settings import Settings, get_settings
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.postgres import connect_with_retry, get_control_plane_dsn
-from app.pnl.types import PnLSnapshot, PnLSnapshotKey
+from app.pnl.types import OpenPositionBasis, PnLSnapshot, PnLSnapshotKey
 
 logger = logging.getLogger(__name__)
+
+
+def _fill_fields(snapshot: PnLSnapshot) -> dict:
+    return {
+        "cash_flow": float(snapshot.cash_flow),
+        "open_positions": {
+            symbol: {"qty": position.qty, "average_price": position.average_price}
+            for symbol, position in snapshot.open_positions.items()
+        },
+    }
+
+
+def _read_fill_fields(row: dict) -> dict:
+    cash_flow = row.get("cash_flow")
+    raw_realized = float(row.get("realized_pnl") or 0.0)
+    return {
+        # Snapshots written before cash flow was tracked separately stored
+        # gross cash proceeds in the realized column.
+        "realized_pnl": raw_realized if cash_flow is not None else 0.0,
+        "cash_flow": float(cash_flow) if cash_flow is not None else raw_realized,
+        "open_positions": {
+            symbol: OpenPositionBasis(int(position["qty"]), float(position["average_price"]))
+            for symbol, position in (row.get("open_positions") or {}).items()
+        },
+    }
 
 
 class PnLStateStore(Protocol):
@@ -122,6 +147,7 @@ class FirestorePnLStateStore:
             "broker_account_id": str(snapshot.key.broker_account_id),
             "strategy_id": str(snapshot.key.strategy_id),
             "realized_pnl": float(snapshot.realized_pnl or 0.0),
+            **_fill_fields(snapshot),
             "unrealized_pnl": float(snapshot.unrealized_pnl or 0.0),
             "gross_exposure": float(snapshot.gross_exposure or 0.0),
             "as_of": snapshot.as_of.isoformat() if snapshot.as_of else None,
@@ -170,7 +196,7 @@ class FirestorePnLStateStore:
                 return None
             return PnLSnapshot(
                 key=key,
-                realized_pnl=float(doc_data.get("realized_pnl") or 0.0),
+                **_read_fill_fields(doc_data),
                 unrealized_pnl=float(doc_data.get("unrealized_pnl") or 0.0),
                 gross_exposure=float(doc_data.get("gross_exposure") or 0.0),
                 as_of=self._parse_dt(doc_data.get("as_of")),
@@ -232,6 +258,7 @@ class FirestorePnLStateStore:
             )
             if existing is not None and existing.session_date == snapshot.session_date:
                 payload["realized_pnl"] = float(existing.realized_pnl or 0.0)
+                payload.update(_fill_fields(existing))
                 snapshot.realized_pnl = existing.realized_pnl
             self._collection.document(
                 self._doc_id(
@@ -307,6 +334,8 @@ class PostgresPnLStateStore:
                 broker_account_id TEXT NOT NULL,
                 strategy_id TEXT NOT NULL,
                 realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
+                cash_flow DOUBLE PRECISION,
+                open_positions JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 unrealized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
                 gross_exposure DOUBLE PRECISION NOT NULL DEFAULT 0,
                 as_of TIMESTAMPTZ,
@@ -324,6 +353,8 @@ class PostgresPnLStateStore:
                 for col, col_type in [
                     ("freshness_updated_at", "TIMESTAMPTZ"),
                     ("freshness_source", "TEXT"),
+                    ("cash_flow", "DOUBLE PRECISION"),
+                    ("open_positions", "JSONB NOT NULL DEFAULT '{}'::jsonb"),
                 ]:
                     cur.execute(f"""
                         DO $$ BEGIN
@@ -347,7 +378,7 @@ class PostgresPnLStateStore:
                 broker_account_id=BrokerAccountId(str(row.get("broker_account_id", ""))),
                 strategy_id=StrategyId(str(row.get("strategy_id", ""))),
             ),
-            realized_pnl=float(row.get("realized_pnl") or 0.0),
+            **_read_fill_fields(row),
             unrealized_pnl=float(row.get("unrealized_pnl") or 0.0),
             gross_exposure=float(row.get("gross_exposure") or 0.0),
             as_of=row.get("as_of"),
@@ -365,7 +396,7 @@ class PostgresPnLStateStore:
     ) -> Optional[PnLSnapshot]:
         sql = f"""
             SELECT tenant_id, broker_account_id, strategy_id,
-                   realized_pnl, unrealized_pnl, gross_exposure, as_of, session_date,
+                   realized_pnl, cash_flow, open_positions, unrealized_pnl, gross_exposure, as_of, session_date,
                    freshness_updated_at, freshness_source
             FROM {self._table}
             WHERE tenant_id = %(tenant_id)s
@@ -391,15 +422,18 @@ class PostgresPnLStateStore:
         sql = f"""
             INSERT INTO {self._table} (
                 tenant_id, broker_account_id, strategy_id,
-                realized_pnl, unrealized_pnl, gross_exposure, as_of, session_date,
+                realized_pnl, cash_flow, open_positions, unrealized_pnl, gross_exposure, as_of, session_date,
                 freshness_updated_at, freshness_source, updated_at
             ) VALUES (
                 %(tenant_id)s, %(broker_account_id)s, %(strategy_id)s,
-                %(realized_pnl)s, %(unrealized_pnl)s, %(gross_exposure)s, %(as_of)s, %(session_date)s,
+                %(realized_pnl)s, %(cash_flow)s, %(open_positions)s::jsonb,
+                %(unrealized_pnl)s, %(gross_exposure)s, %(as_of)s, %(session_date)s,
                 %(freshness_updated_at)s, %(freshness_source)s, NOW()
             )
             ON CONFLICT (tenant_id, broker_account_id, strategy_id) DO UPDATE SET
                 realized_pnl = EXCLUDED.realized_pnl,
+                cash_flow = EXCLUDED.cash_flow,
+                open_positions = EXCLUDED.open_positions,
                 unrealized_pnl = EXCLUDED.unrealized_pnl,
                 gross_exposure = EXCLUDED.gross_exposure,
                 as_of = EXCLUDED.as_of,
@@ -413,6 +447,8 @@ class PostgresPnLStateStore:
             "broker_account_id": str(snapshot.key.broker_account_id),
             "strategy_id": str(snapshot.key.strategy_id),
             "realized_pnl": float(snapshot.realized_pnl or 0.0),
+            "cash_flow": float(snapshot.cash_flow),
+            "open_positions": json.dumps(_fill_fields(snapshot)["open_positions"]),
             "unrealized_pnl": float(snapshot.unrealized_pnl or 0.0),
             "gross_exposure": float(snapshot.gross_exposure or 0.0),
             "as_of": snapshot.as_of,
@@ -428,11 +464,12 @@ class PostgresPnLStateStore:
         sql = f"""
             INSERT INTO {self._table} (
                 tenant_id, broker_account_id, strategy_id,
-                realized_pnl, unrealized_pnl, gross_exposure, as_of, session_date,
+                realized_pnl, cash_flow, open_positions, unrealized_pnl, gross_exposure, as_of, session_date,
                 freshness_updated_at, freshness_source, updated_at
             ) VALUES (
                 %(tenant_id)s, %(broker_account_id)s, %(strategy_id)s,
-                %(realized_pnl)s, %(unrealized_pnl)s, %(gross_exposure)s, %(as_of)s, %(session_date)s,
+                %(realized_pnl)s, %(cash_flow)s, %(open_positions)s::jsonb,
+                %(unrealized_pnl)s, %(gross_exposure)s, %(as_of)s, %(session_date)s,
                 %(freshness_updated_at)s, %(freshness_source)s, NOW()
             )
             ON CONFLICT (tenant_id, broker_account_id, strategy_id) DO UPDATE SET
@@ -441,6 +478,11 @@ class PostgresPnLStateStore:
                     THEN EXCLUDED.realized_pnl
                     ELSE {self._table}.realized_pnl
                 END,
+                cash_flow = CASE
+                    WHEN {self._table}.session_date IS DISTINCT FROM EXCLUDED.session_date
+                    THEN EXCLUDED.cash_flow
+                    ELSE {self._table}.cash_flow
+                END,
                 unrealized_pnl = EXCLUDED.unrealized_pnl,
                 gross_exposure = EXCLUDED.gross_exposure,
                 as_of = EXCLUDED.as_of,
@@ -448,13 +490,15 @@ class PostgresPnLStateStore:
                 freshness_updated_at = EXCLUDED.freshness_updated_at,
                 freshness_source = EXCLUDED.freshness_source,
                 updated_at = NOW()
-            RETURNING realized_pnl
+            RETURNING realized_pnl, cash_flow, open_positions
         """
         payload = {
             "tenant_id": str(snapshot.key.tenant_id),
             "broker_account_id": str(snapshot.key.broker_account_id),
             "strategy_id": str(snapshot.key.strategy_id),
             "realized_pnl": float(snapshot.realized_pnl or 0.0),
+            "cash_flow": float(snapshot.cash_flow),
+            "open_positions": json.dumps(_fill_fields(snapshot)["open_positions"]),
             "unrealized_pnl": float(snapshot.unrealized_pnl or 0.0),
             "gross_exposure": float(snapshot.gross_exposure or 0.0),
             "as_of": snapshot.as_of,
@@ -467,7 +511,10 @@ class PostgresPnLStateStore:
                 cur.execute(sql, payload)
                 row = cur.fetchone()
         if row:
-            snapshot.realized_pnl = float(row[0] or 0.0)
+            fields = _read_fill_fields(dict(zip(("realized_pnl", "cash_flow", "open_positions"), row)))
+            snapshot.realized_pnl = fields["realized_pnl"]
+            snapshot.cash_flow = fields["cash_flow"]
+            snapshot.open_positions = fields["open_positions"]
 
     def list_account_snapshots(
         self,
@@ -477,7 +524,7 @@ class PostgresPnLStateStore:
     ) -> list[PnLSnapshot]:
         sql = f"""
             SELECT tenant_id, broker_account_id, strategy_id,
-                   realized_pnl, unrealized_pnl, gross_exposure, as_of, session_date,
+                   realized_pnl, cash_flow, open_positions, unrealized_pnl, gross_exposure, as_of, session_date,
                    freshness_updated_at, freshness_source
             FROM {self._table}
             WHERE tenant_id = %(tenant_id)s
@@ -516,6 +563,7 @@ class RedisPnLStateStore:
             "broker_account_id": str(snapshot.key.broker_account_id),
             "strategy_id": str(snapshot.key.strategy_id),
             "realized_pnl": float(snapshot.realized_pnl or 0.0),
+            **_fill_fields(snapshot),
             "unrealized_pnl": float(snapshot.unrealized_pnl or 0.0),
             "gross_exposure": float(snapshot.gross_exposure or 0.0),
             "as_of": snapshot.as_of.isoformat() if snapshot.as_of else None,
@@ -555,7 +603,7 @@ class RedisPnLStateStore:
                     ),
                     strategy_id=StrategyId(str(data.get("strategy_id", ""))),
                 ),
-                realized_pnl=float(data.get("realized_pnl") or 0.0),
+                **_read_fill_fields(data),
                 unrealized_pnl=float(data.get("unrealized_pnl") or 0.0),
                 gross_exposure=float(data.get("gross_exposure") or 0.0),
                 as_of=as_of,
@@ -592,6 +640,8 @@ class RedisPnLStateStore:
         )
         if existing is not None and existing.session_date == snapshot.session_date:
             snapshot.realized_pnl = existing.realized_pnl
+            snapshot.cash_flow = existing.cash_flow
+            snapshot.open_positions = existing.open_positions
         self.upsert_snapshot(snapshot)
 
     def list_account_snapshots(
@@ -619,11 +669,14 @@ def _firestore_collection_name(settings: Settings) -> str:
 
 def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
     settings = settings or get_settings()
+    live = str(os.getenv("TRADE_MODE", "")).strip().upper() == "LIVE"
     backend = str(
         os.getenv("PNL_STATE_BACKEND", settings.control_plane_backend or "firestore")
     ).strip().lower()
 
     if backend in {"inmemory", "memory", "local"}:
+        if live:
+            raise RuntimeError("LIVE requires a durable P&L state store")
         return InMemoryPnLStateStore()
 
     if backend in {"postgres", "pg", "db", "database"}:
@@ -632,6 +685,8 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
             dsn = get_control_plane_dsn(settings)
             return PostgresPnLStateStore(dsn=dsn, table_name=table_name)
         except Exception as exc:
+            if live:
+                raise RuntimeError("LIVE PostgreSQL P&L state store is unavailable") from exc
             logger.warning(
                 "PnL state backend postgres unavailable; falling back to in-memory: %s",
                 exc,
@@ -641,6 +696,8 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
     if backend in {"redis", "cache"}:
         redis_url = str(os.getenv("PNL_STATE_REDIS_URL", "")).strip()
         if not redis_url:
+            if live:
+                raise RuntimeError("LIVE Redis P&L state requires PNL_STATE_REDIS_URL")
             logger.warning(
                 "PnL state backend redis requested but PNL_STATE_REDIS_URL is missing; falling back to in-memory"
             )
@@ -655,6 +712,8 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
                 key_prefix=os.getenv("PNL_STATE_REDIS_PREFIX", "pnl_snapshot"),
             )
         except Exception as exc:
+            if live:
+                raise RuntimeError("LIVE Redis P&L state store is unavailable") from exc
             logger.warning(
                 "PnL state backend redis unavailable; falling back to in-memory: %s",
                 exc,
@@ -670,6 +729,8 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
             collection_name=_firestore_collection_name(settings),
         )
     except Exception as exc:
+        if live:
+            raise RuntimeError("LIVE Firestore P&L state store is unavailable") from exc
         logger.warning(
             "PnL state backend firestore unavailable; falling back to in-memory: %s",
             exc,

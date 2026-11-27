@@ -1,5 +1,5 @@
 """
-ProfitEngine: decide when to sweep profits based on daily total PnL.
+ProfitEngine: decide when to sweep profits based on daily realized PnL.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class ProfitEngine:
     Profit booking engine.
 
     For now, it only implements a simple per-(tenant, account, strategy) daily
-    profit target: once total PnL >= target, we recommend sweeping profits
+    profit target: once realized PnL >= target, we recommend sweeping profits
     (e.g. by closing all open positions for that account).
 
     Integration with actual square-off is handled by Hub/OrderRouter.
@@ -79,7 +79,7 @@ class ProfitEngine:
     ) -> ProfitDecision:
         """
         Determine whether profit sweep should be triggered for the given
-        tenant/account/strategy based on daily total PnL.
+        tenant/account/strategy based on daily realized PnL.
         """
         cfg = self._get_config_for(
             tenant_id=tenant_id,
@@ -108,9 +108,7 @@ class ProfitEngine:
                 target=cfg.daily_target,
             )
 
-        realized = float(snapshot.realized_pnl or 0.0)
-        unrealized = float(snapshot.unrealized_pnl or 0.0)
-        total = realized + unrealized
+        total = float(snapshot.realized_pnl or 0.0)
 
         if total >= cfg.daily_target:
             return ProfitDecision(
@@ -133,5 +131,5 @@ __all__ = ["ProfitEngine", "ProfitDecision", "ProfitConfig"]
 # Summary:
 # - ProfitEngine implements a simple daily profit target per (tenant, account, strategy).
 # - Hub's profit watchdog loop uses it to trigger one-time "sweep all positions"
-#   orders via OrderRouter when daily total PnL >= configured target.
+#   orders via OrderRouter when daily realized PnL >= configured target.
 # - Feature is opt-in via PROFIT_ENABLE_DAILY_TARGET / PROFIT_DAILY_TARGET envs.

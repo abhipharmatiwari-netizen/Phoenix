@@ -48,6 +48,7 @@ def settings():
 def mock_pnl_engine():
     """Create mock PnL engine."""
     engine = MagicMock(spec=PnLEngine)
+    engine.get_current_realized_pnl = MagicMock(return_value=0.0)
     engine.get_current_total_pnl = MagicMock(return_value=0.0)
     # Return None so sweep falls back to cash PnL (no control data configured in these tests)
     engine.get_control_total_pnl = MagicMock(return_value=None)
@@ -181,7 +182,7 @@ class TestSimpleStrategyIntegration:
             return_value=(False, "Maximum sweeps reached for today")
         )
         
-        mock_pnl_engine.get_current_total_pnl.return_value = 1500.0
+        mock_pnl_engine.get_current_realized_pnl.return_value = 1500.0
         mock_state_store.get_positions.return_value = [create_position()]
         
         await profit_sweep_engine.maybe_sweep_simple([mock_runner])
@@ -204,7 +205,7 @@ class TestSimpleStrategyIntegration:
         )
         
         # Set realized PnL above SIMPLE target
-        mock_pnl_engine.get_current_total_pnl.return_value = (
+        mock_pnl_engine.get_current_realized_pnl.return_value = (
             settings.profit_daily_target + 500
         )
         position = create_position()
@@ -230,7 +231,7 @@ class TestSimpleStrategyIntegration:
         )
         
         # Set realized PnL below SIMPLE target
-        mock_pnl_engine.get_current_total_pnl.return_value = (
+        mock_pnl_engine.get_current_realized_pnl.return_value = (
             settings.profit_daily_target - 200
         )
         mock_state_store.get_positions.return_value = [create_position()]
@@ -256,7 +257,7 @@ class TestSimpleStrategyIntegration:
             return_value=(True, None)
         )
         
-        mock_pnl_engine.get_current_total_pnl.return_value = (
+        mock_pnl_engine.get_current_realized_pnl.return_value = (
             settings.profit_daily_target + 100
         )
         mock_state_store.get_positions.return_value = []  # No positions
@@ -447,7 +448,7 @@ class TestDisabledAndEdgeCases:
             return_value=(True, None)
         )
         
-        mock_pnl_engine.get_current_total_pnl.return_value = None
+        mock_pnl_engine.get_current_realized_pnl.return_value = None
         
         # Should skip gracefully
         await profit_sweep_engine.maybe_sweep_simple([mock_runner])

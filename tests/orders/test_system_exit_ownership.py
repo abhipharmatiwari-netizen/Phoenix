@@ -103,11 +103,13 @@ def test_lifecycle_attributes_system_exit_pnl_to_ownership_strategy(monkeypatch)
             message="filled",
             filled_quantity=65,
             average_price=123.45,
+            details={"fees": 2.50},
         ),
         ownership_strategy_id="ema20_strategy",
     )
 
     assert len(pnl_spy.trade_events) == 1
     assert pnl_spy.trade_events[0].strategy_id == "ema20_strategy"
+    assert pnl_spy.trade_events[0].fees == 2.50
     assert len(pnl_spy.close_events) == 1
     assert pnl_spy.close_events[0].strategy_id == "ema20_strategy"

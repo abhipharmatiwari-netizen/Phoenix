@@ -120,7 +120,7 @@ def test_risk_engine_blocks_when_account_daily_loss_reached(monkeypatch):
             strategy_id="strat-a",
             symbol="SBIN",
             qty=1,
-            price=300.0,
+            price=400.0,
             trade_time=now,
             fees=0.0,
         )
@@ -132,11 +132,15 @@ def test_risk_engine_blocks_when_account_daily_loss_reached(monkeypatch):
             strategy_id="strat-b",
             symbol="SBIN",
             qty=1,
-            price=250.0,
+            price=350.0,
             trade_time=now,
             fees=0.0,
         )
     )
+    for strategy_id in ("strat-a", "strat-b"):
+        pnl_engine.on_trade(
+            TradeEvent("tenant-1", "acc-1", strategy_id, "SBIN", -1, 100.0, now)
+        )
     engine = RiskEngine(pnl_engine=pnl_engine)
 
     allowed, reason = engine.check_order_allowed(
