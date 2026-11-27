@@ -8,6 +8,7 @@ import pytest
 
 from app.core import ws_runner
 from app.core.signal_metrics import get_labeled_metrics
+from app.runners.stream_position_quotes import retain_position_quotes
 
 
 class _FakeSmartWebSocketV2:
@@ -86,6 +87,24 @@ def test_swap_subscriptions_unsubscribes_removed_tokens(ws_module):
     assert removed_payload == [{"exchangeType": 1, "tokens": ["102"]}]
     assert runner.sws.unsubscribe_calls
     assert runner.sws.subscribe_calls
+
+
+def test_atm_rollover_subscribes_new_strike_and_keeps_held_strike(ws_module):
+    runner = _runner(ws_module)
+    runner.token_list = [{"exchangeType": 5, "tokens": ["101"]}]
+    old_symbol = "NATURALGAS23DEC26325CE"
+    previous = {"NG_ATM_CE_325": {"symbol": old_symbol, "token": "101", "exchangeType": 5}}
+    active = {"NG_ATM_CE_330": {"symbol": "NATURALGAS23DEC26330CE", "token": "102", "exchangeType": 5}}
+    next_tokens = [{"exchangeType": 5, "tokens": ["102"]}]
+    _, _, retained_tokens = retain_position_quotes(
+        symbols={old_symbol}, active_meta=active, previous_meta=previous,
+        token_labels={"102": "NG_ATM_CE_330"}, token_list=next_tokens,
+    )
+
+    assert runner.swap_subscriptions(retained_tokens)[0] == []
+    assert runner.sws.unsubscribe_calls == []
+    assert runner.sws.subscribe_calls[-1][-1] == [{"exchangeType": 5, "tokens": ["101", "102"]}]
+    assert runner.swap_subscriptions(next_tokens) == ([{"exchangeType": 5, "tokens": ["101"]}], True)
 
 
 def test_resubscribe_serializes_parallel_mutations(ws_module):

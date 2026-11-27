@@ -212,13 +212,13 @@ async def test_get_account_pnl_uses_live_position_marks_for_account_aggregate(mo
     monkeypatch.setattr(tenant_routes, "get_hub_runtime", lambda: runtime)
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price_for_instrument",
+        "get_last_tick_for_instrument",
         lambda **kwargs: {
-            "NATURALGAS23APR26270CE": 23.70,
-            "BANKNIFTY30MAR2654000CE": 569.10,
+            "NATURALGAS23APR26270CE": {"price": 23.70},
+            "BANKNIFTY30MAR2654000CE": {"price": 569.10},
         }.get(kwargs.get("symbol")),
     )
-    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_price", lambda label: None)
+    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_tick", lambda label: None)
 
     payload = await tenant_routes.get_account_pnl(
         broker_account_id=BrokerAccountId("acc-1"),
@@ -282,10 +282,10 @@ async def test_get_account_pnl_overlays_live_marks_when_strategy_snapshot_has_no
     monkeypatch.setattr(tenant_routes, "get_hub_runtime", lambda: runtime)
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price_for_instrument",
-        lambda **kwargs: 23.70 if kwargs.get("symbol") == "NATURALGAS23APR26270CE" else None,
+        "get_last_tick_for_instrument",
+        lambda **kwargs: {"price": 23.70} if kwargs.get("symbol") == "NATURALGAS23APR26270CE" else None,
     )
-    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_price", lambda label: None)
+    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_tick", lambda label: None)
 
     payload = await tenant_routes.get_account_pnl(
         broker_account_id=BrokerAccountId("acc-1"),
@@ -341,10 +341,10 @@ async def test_get_account_pnl_returns_live_marks_when_strategy_snapshot_missing
     monkeypatch.setattr(tenant_routes, "get_hub_runtime", lambda: runtime)
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price_for_instrument",
-        lambda **kwargs: 16.15 if kwargs.get("symbol") == "NATURALGAS22MAY26255CE" else None,
+        "get_last_tick_for_instrument",
+        lambda **kwargs: {"price": 16.15} if kwargs.get("symbol") == "NATURALGAS22MAY26255CE" else None,
     )
-    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_price", lambda label: None)
+    monkeypatch.setattr(tenant_routes.dashboard_bus, "get_last_tick", lambda label: None)
 
     payload = await tenant_routes.get_account_pnl(
         broker_account_id=BrokerAccountId("acc-1"),

@@ -49,6 +49,7 @@ export interface HubPosition {
   entry_ts: string;
   product_type: string;
   ltp: number | null;
+  mark_ts?: string | null;
   unrealized_pnl?: number | null;
 }
 

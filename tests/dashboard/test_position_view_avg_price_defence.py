@@ -24,13 +24,13 @@ def _stub_dashboard_bus_ltp(monkeypatch):
     """Force LTP lookup to return a known value (151.20 — the incident LTP)."""
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price_for_instrument",
-        lambda *, symbol=None, token=None: 151.20,
+        "get_last_tick_for_instrument",
+        lambda *, symbol=None, token=None: {"price": 151.20},
     )
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price",
-        lambda symbol: 151.20,
+        "get_last_tick",
+        lambda symbol: {"price": 151.20},
     )
 
 
@@ -190,12 +190,12 @@ def test_no_ltp_returns_none_unrealized_without_alerting(caplog, monkeypatch):
     misleading-profit risk)."""
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price_for_instrument",
+        "get_last_tick_for_instrument",
         lambda *, symbol=None, token=None: None,
     )
     monkeypatch.setattr(
         tenant_routes.dashboard_bus,
-        "get_last_price",
+        "get_last_tick",
         lambda symbol: None,
     )
     pos = {

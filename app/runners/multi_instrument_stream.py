@@ -86,6 +86,7 @@ from app.runners.stream_runtime import (
     start_health_server as _start_health_server,
 )
 from app.runners.stream_event_queue import LatestPerKeyDispatcher, StreamEventQueue
+from app.runners.stream_position_quotes import hub_position_symbols, retain_position_quotes
 from app.runners.stream_strategy_helpers import (
     iter_instruments as _iter_instruments,
     normalize_strategy_entries as _normalize_strategy_entries,
@@ -2203,6 +2204,7 @@ def stream_multi_instruments(
         "token_labels": token_labels,
         "token_list": token_list,
         "instrument_meta": instrument_meta,
+        "position_quote_meta": {},
         "label_to_underlying": {
             lbl: _underlying_label_for_label(lbl) for lbl in instrument_meta
         },
@@ -2256,10 +2258,9 @@ def stream_multi_instruments(
             token = str(tok)
             if token not in subscribed_tokens:
                 continue
-            label = str(lbl)
-            if merged.get(token) == label:
+            if token in merged:
                 continue
-            merged[token] = label
+            merged[token] = str(lbl)
             added += 1
         if added:
             logger.info(
@@ -2271,7 +2272,8 @@ def stream_multi_instruments(
     def _resolve_label_from_runtime_state(token: str, exch_type: Any) -> Optional[str]:
         exchange_type = _safe_int(exch_type)
 
-        for candidate_label, meta in list(instrument_state["instrument_meta"].items()):
+        quote_meta = instrument_state["instrument_meta"] | instrument_state["position_quote_meta"]
+        for candidate_label, meta in quote_meta.items():
             if str(meta.get("token") or "") != token:
                 continue
             meta_exch_type = _safe_int(meta.get("exchangeType"))
@@ -2287,6 +2289,19 @@ def stream_multi_instruments(
         if tracked_label:
             return str(tracked_label)
         return None
+
+    def _retain_hub_position_quotes(active_meta, labels, subscriptions):
+        if not getattr(settings, "enable_multi_hub", False):
+            return {}, labels, subscriptions
+        from app.hub.runtime import get_hub_runtime
+
+        return retain_position_quotes(
+            symbols=hub_position_symbols(get_hub_runtime()),
+            active_meta=active_meta,
+            previous_meta=(instrument_state["instrument_meta"] | instrument_state["position_quote_meta"]),
+            token_labels=labels,
+            token_list=subscriptions,
+        )
 
     subscribed_tokens: set[tuple[int, str]] = set()
     for entry in token_list or []:
@@ -2711,14 +2726,19 @@ def stream_multi_instruments(
         instrument_meta,
     )
     token_list = executed_tokens_tracker.extend_token_list(token_list)
-    instrument_state["token_list"] = token_list
-    if sync_executed_token_labels:
-        merged_startup_labels = _merge_executed_token_labels(
-            token_labels_ref["map"],
-            token_list,
+    startup_labels = _merge_executed_token_labels(token_labels_ref["map"], token_list)
+    try:
+        held_meta, startup_labels, token_list = _retain_hub_position_quotes(
+            instrument_meta, startup_labels, token_list
         )
-        token_labels_ref["map"] = merged_startup_labels
-        instrument_state["token_labels"] = dict(merged_startup_labels)
+    except Exception:
+        logger.warning("Could not load hub position quote subscriptions at startup", exc_info=True)
+    else:
+        instrument_state["position_quote_meta"] = held_meta
+        dashboard_bus.set_instrument_meta(instrument_meta | held_meta)
+    instrument_state["token_list"] = token_list
+    token_labels_ref["map"] = startup_labels
+    instrument_state["token_labels"] = dict(startup_labels)
     if trade_mode == "LIVE" and os.getenv("SKIP_RMS_CHECK", "0").lower() not in {
         "1",
         "true",
@@ -4489,7 +4509,20 @@ def stream_multi_instruments(
             tick_counter["count"] += 1
 
         ts = datetime.now(timezone.utc)
-        meta = instrument_state["instrument_meta"].get(label)
+        position_quote = instrument_state["position_quote_meta"].get(label)
+        meta = position_quote or instrument_state["instrument_meta"].get(label)
+        if meta is not None:
+            expected_token = meta.get("token")
+            if expected_token is not None and str(expected_token) != token:
+                return
+            tick_exchange = _safe_int(exch_type)
+            expected_exchange = _safe_int(meta.get("exchangeType"))
+            if (
+                tick_exchange is not None
+                and expected_exchange is not None
+                and tick_exchange != expected_exchange
+            ):
+                return
         
         # Log trading window check
         in_window = _is_in_trading_window(meta, ts)
@@ -4521,6 +4554,10 @@ def stream_multi_instruments(
                 token=token,
                 symbol=str(tick_symbol) if tick_symbol else None,
             )
+
+        # Only the active universe drives indicator and strategy dispatch.
+        if position_quote is not None:
+            return
 
         # RISK-5.4: Feed India VIX tick into circuit breaker for volatility protection.
         if label == "INDIAVIX_IDX":
@@ -4727,12 +4764,6 @@ def stream_multi_instruments(
         on_close=on_close,
     )
 
-    def _apply_token_label_refresh(next_token_labels: Dict[str, str]) -> None:
-        if token_labels_ref["map"] != next_token_labels:
-            token_labels_ref["map"] = dict(next_token_labels)
-            instrument_state["token_labels"] = dict(next_token_labels)
-        _prune_indicator_state_from_token_map()
-
     def _apply_atm_refresh_changes(
         *,
         next_instruments: List[Dict[str, Any]],
@@ -4741,56 +4772,60 @@ def stream_multi_instruments(
         next_instrument_meta: Dict[str, Dict[str, Any]],
         next_label_to_underlying: Dict[str, str],
     ) -> None:
-        logger.info("ATM refresh detected changes, resubscribing...")
-        old_label_map = dict(token_labels_ref["map"])
+        next_token_list = executed_tokens_tracker.extend_token_list(next_token_list)
+        next_token_labels = _merge_executed_token_labels(next_token_labels, next_token_list)
+        held_meta, next_token_labels, next_token_list = _retain_hub_position_quotes(
+            next_instrument_meta, next_token_labels, next_token_list
+        )
         old_token_list = instrument_state["token_list"]
-        old_instrument_meta = dict(instrument_state["instrument_meta"])
-        merged_labels = dict(old_label_map)
-        merged_labels.update(next_token_labels)
-        token_labels_ref["map"] = merged_labels
+        old_instrument_meta = instrument_state["instrument_meta"]
+        subscriptions_changed = next_token_list != old_token_list
+        if subscriptions_changed and runner.state.status != "connected":
+            logger.warning(
+                "ATM refresh deferred while WebSocket status is %s", runner.state.status
+            )
+            return
+        if (
+            not subscriptions_changed
+            and next_token_labels == token_labels_ref["map"]
+            and next_instrument_meta == old_instrument_meta
+            and held_meta == instrument_state["position_quote_meta"]
+        ):
+            return
 
+        token_labels_ref["map"] = dict(next_token_labels)
         instrument_state["instruments"] = next_instruments
-        instrument_state["token_labels"] = dict(merged_labels)
+        instrument_state["token_labels"] = dict(next_token_labels)
         instrument_state["token_list"] = next_token_list
         instrument_state["instrument_meta"] = next_instrument_meta
+        instrument_state["position_quote_meta"] = held_meta
         instrument_state["label_to_underlying"] = dict(next_label_to_underlying)
-        dashboard_bus.set_instrument_meta(next_instrument_meta)
-        if index_monitor is not None:
-            index_monitor.update_instrument_meta(next_instrument_meta)
-        refresh_summary = _refresh_strategy_instances_after_atm_update(
-            strategies,
-            next_instrument_meta,
-            previous_instrument_meta=old_instrument_meta,
-            reconcile_open_legs=(
-                stability_flags.option_atm_refresh_reconcile_open_legs
-            ),
-        )
-        if refresh_summary["open_legs_before"] > 0:
-            log_event(
-                logger,
-                event_type="ATM_REFRESH_STRATEGY_STATE",
-                message="Refreshed strategy ATM labels and option leg state.",
-                level=logging.INFO,
-                mode=stability_flags.option_atm_refresh_reconcile_open_legs,
-                open_legs_before=refresh_summary["open_legs_before"],
-                open_legs_after=refresh_summary["open_legs_after"],
-                reconciled=refresh_summary["reconciled"],
-                cleared=refresh_summary["cleared"],
+        dashboard_bus.set_instrument_meta(next_instrument_meta | held_meta)
+        if next_instrument_meta != old_instrument_meta:
+            if index_monitor is not None:
+                index_monitor.update_instrument_meta(next_instrument_meta)
+            refresh_summary = _refresh_strategy_instances_after_atm_update(
+                strategies,
+                next_instrument_meta,
+                previous_instrument_meta=old_instrument_meta,
+                reconcile_open_legs=stability_flags.option_atm_refresh_reconcile_open_legs,
             )
-        risk_manager.instrument_meta = next_instrument_meta
-        removed_payload, unsub_ok = runner.swap_subscriptions(
-            next_token_list,
-            old_token_list=old_token_list,
-        )
-        if unsub_ok and removed_payload:
-            stale_tokens = {
-                str(tok)
-                for entry in removed_payload
-                for tok in entry.get("tokens", [])
-            }
-            for tok in stale_tokens:
-                token_labels_ref["map"].pop(str(tok), None)
-                instrument_state["token_labels"].pop(str(tok), None)
+            if refresh_summary["open_legs_before"] > 0:
+                log_event(
+                    logger,
+                    event_type="ATM_REFRESH_STRATEGY_STATE",
+                    message="Refreshed strategy ATM labels and option leg state.",
+                    level=logging.INFO,
+                    mode=stability_flags.option_atm_refresh_reconcile_open_legs,
+                    open_legs_before=refresh_summary["open_legs_before"],
+                    open_legs_after=refresh_summary["open_legs_after"],
+                    reconciled=refresh_summary["reconciled"],
+                    cleared=refresh_summary["cleared"],
+                )
+            risk_manager.instrument_meta = next_instrument_meta
+        if subscriptions_changed:
+            logger.info("ATM refresh detected changes, resubscribing...")
+            runner.swap_subscriptions(next_token_list, old_token_list=old_token_list)
         _prune_indicator_state_from_token_map()
 
     refresh_interval = int(os.getenv("ATM_REFRESH_INTERVAL_SECONDS", "300"))
@@ -4845,45 +4880,14 @@ def stream_multi_instruments(
                     instrument_controller=instrument_controller,
                     underlying_label_for_label=_new_underlying_label_for_label,
                 )
-                # Enforce "always stream executed tokens" on top of the fresh universe
-                new_token_list = executed_tokens_tracker.extend_token_list(
-                    new_token_list
-                )
-                next_token_labels = _merge_executed_token_labels(
-                    new_token_labels,
-                    new_token_list,
-                )
                 _mark_universe_build_success(
                     source="atm_refresh",
                     instrument_count=len(new_instruments),
                     token_exchange_count=len(new_token_list),
                 )
-                current_labels = set(token_labels_ref["map"].keys())
-                next_labels = set(next_token_labels.keys())
-                if next_labels == current_labels:
-                    event_queue.submit_and_wait(
-                        lambda next_token_labels=dict(next_token_labels): _apply_token_label_refresh(
-                            next_token_labels
-                        ),
-                        description="atm_refresh_labels",
-                        timeout=max(30.0, float(refresh_interval)),
-                    )
-                    continue
-                
-                # CHECK: Only resubscribe if WebSocket is healthy
-                # This prevents the race condition where resubscribe forces
-                # a reconnect that breaks the data stream
-                if runner.state.status != "connected":
-                    logger.warning(
-                        "ATM refresh detected changes but WebSocket is not healthy (status=%s). "
-                        "Deferring resubscribe to next cycle...",
-                        runner.state.status
-                    )
-                    continue
-                
                 event_queue.submit_and_wait(
                     lambda new_instruments=list(new_instruments),
-                    next_token_labels=dict(next_token_labels),
+                    next_token_labels=dict(new_token_labels),
                     new_token_list=list(new_token_list),
                     new_instrument_meta=dict(new_instrument_meta),
                     next_label_to_underlying={

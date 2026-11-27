@@ -178,12 +178,17 @@ def _normalize_position_view(pos: Any) -> dict[str, Any]:
         product_type = str(product_type or "")
 
     token_text = str(token).strip() if token not in (None, "") else None
-    ltp = dashboard_bus.get_last_price_for_instrument(
+    tick = dashboard_bus.get_last_tick_for_instrument(
         symbol=symbol or None,
         token=token_text,
     )
-    if ltp is None and symbol:
-        ltp = dashboard_bus.get_last_price(symbol)
+    if tick is None and symbol:
+        tick = dashboard_bus.get_last_tick(symbol)
+    try:
+        ltp = float(tick["price"]) if tick is not None else None
+    except (KeyError, TypeError, ValueError):
+        ltp = None
+    mark_ts = tick.get("ts") if tick is not None else None
 
     side = "BUY" if qty > 0 else "SELL" if qty < 0 else ""
     lot_size = lot_size_for_symbol(symbol)
@@ -230,6 +235,7 @@ def _normalize_position_view(pos: Any) -> dict[str, Any]:
         "product_type": product_type,
         "side": side,
         "ltp": ltp,
+        "mark_ts": mark_ts.isoformat() if isinstance(mark_ts, datetime) else mark_ts,
         "unrealized_pnl": unrealized_pnl,
     }
 

@@ -869,6 +869,7 @@ def _build_hub_positions_snapshot(
                     "entry_ts": view.get("entry_ts"),
                     "product_type": str(view.get("product_type") or ""),
                     "ltp": view.get("ltp"),
+                    "mark_ts": view.get("mark_ts"),
                     "unrealized_pnl": view.get("unrealized_pnl"),
                 }
             )

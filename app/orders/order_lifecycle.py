@@ -1037,6 +1037,17 @@ class OrderLifecycleService:
             records_snapshot = list(self._position_records.values())
         return [copy.deepcopy(record) for record in records_snapshot]
 
+    def position_quote_symbols(self) -> set[str]:
+        """Bridge the gap between entry submission/fill and the next positions poll."""
+        self._prune_recent_entry_submissions()
+        with self._recent_entry_lock:
+            symbols = set()
+            for ctx in self._recent_entry_submissions.values():
+                record = self._position_records.get(ctx.position_scope_key or "")
+                if record and record.position_state not in {PositionState.NONE, PositionState.FLAT}:
+                    symbols.add(ctx.symbol.strip().upper())
+            return symbols
+
     def force_clear_position_record(
         self,
         *,

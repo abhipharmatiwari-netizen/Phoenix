@@ -55,7 +55,29 @@ class DashboardBus:
     # Store instrument metadata (lot sizes, tokens) for later use.
     def set_instrument_meta(self, meta: Dict[str, Dict[str, Any]]) -> None:
         with self._lock:
-            self._instrument_meta = dict(meta or {})
+            next_meta = dict(meta or {})
+            previous = self._instrument_meta
+            ticks_by_contract = {
+                identity: self._last_ticks[label]
+                for label, row in previous.items()
+                if label in self._last_ticks and (identity := self._instrument_identity(row))
+            }
+            for label in dict.fromkeys((*previous, *next_meta)):
+                old_contract = self._instrument_identity(previous.get(label, {}))
+                new_contract = self._instrument_identity(next_meta.get(label, {}))
+                if label in previous and label in next_meta and old_contract == new_contract:
+                    continue
+                self._last_ticks.pop(label, None)
+                if new_contract in ticks_by_contract:
+                    self._last_ticks[label] = dict(ticks_by_contract[new_contract])
+            self._instrument_meta = next_meta
+
+    @staticmethod
+    def _instrument_identity(meta: Dict[str, Any]) -> tuple[str, str, str] | None:
+        symbol = str(meta.get("symbol") or "").strip().upper()
+        token = str(meta.get("token") or meta.get("symboltoken") or "").strip()
+        exchange = str(meta.get("exchangeType") or meta.get("exchange") or "").strip().upper()
+        return (symbol, token, exchange) if symbol and token else None
 
     # Upsert a single instrument metadata row without replacing the full map.
     def upsert_instrument_meta(self, label: str, meta: Dict[str, Any]) -> None:
@@ -63,8 +85,11 @@ class DashboardBus:
         if not key:
             return
         with self._lock:
-            merged = dict(self._instrument_meta.get(key, {}))
+            existing = self._instrument_meta.get(key, {})
+            merged = dict(existing)
             merged.update(dict(meta or {}))
+            if self._instrument_identity(existing) != self._instrument_identity(merged):
+                self._last_ticks.pop(key, None)
             self._instrument_meta[key] = merged
 
     # Resolve instrument metadata by symbol or token (thread-safe snapshot lookup).
@@ -101,24 +126,21 @@ class DashboardBus:
         symbol: Optional[str] = None,
         token: Optional[str] = None,
     ) -> Optional[str]:
-        sym = str(symbol or "").upper()
-        tok = str(token or "")
-        if not sym and not tok:
-            return None
         with self._lock:
-            for label, meta in self._instrument_meta.items():
-                if tok:
-                    meta_token = (
-                        meta.get("token")
-                        or meta.get("symboltoken")
-                        or meta.get("instrument_token")
-                    )
-                    if meta_token is not None and str(meta_token) == tok:
-                        return str(label)
-                if sym:
-                    meta_symbol = str(meta.get("symbol") or "").upper()
-                    if meta_symbol and meta_symbol == sym:
-                        return str(label)
+            return self._resolve_label_locked(symbol=symbol, token=token)
+
+    def _resolve_label_locked(self, *, symbol: Optional[str], token: Optional[str]) -> Optional[str]:
+        sym = str(symbol or "").strip().upper()
+        tok = str(token or "").strip()
+        for label, meta in self._instrument_meta.items():
+            meta_symbol = str(meta.get("symbol") or "").strip().upper()
+            if sym and meta_symbol:
+                if meta_symbol == sym:
+                    return label
+                continue
+            meta_token = meta.get("token") or meta.get("symboltoken") or meta.get("instrument_token")
+            if tok and str(meta_token or "") == tok:
+                return label
         return None
 
     # Update realized PnL total shown on the dashboard.
@@ -144,10 +166,22 @@ class DashboardBus:
         symbol: Optional[str] = None,
         token: Optional[str] = None,
     ) -> Optional[float]:
-        label = self.resolve_label(symbol=symbol, token=token)
-        if not label:
+        tick = self.get_last_tick_for_instrument(symbol=symbol, token=token)
+        if tick is None:
             return None
-        return self.get_last_price(label)
+        try:
+            return float(tick["price"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def get_last_tick_for_instrument(
+        self, *, symbol: Optional[str] = None, token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read the quote and its timestamp under the same contract mapping."""
+        with self._lock:
+            label = self._resolve_label_locked(symbol=symbol, token=token)
+            tick = self._last_ticks.get(label) if label else None
+            return dict(tick) if tick else None
 
     # Return latest raw tick payload for a label.
     def get_last_tick(self, label: str) -> Optional[Dict[str, Any]]:

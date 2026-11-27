@@ -80,6 +80,10 @@ def test_order_lifecycle_recent_entry_submission_survives_immediate_fill(monkeyp
     assert hint["strategy_name"] == "ema20-trend"
     assert hint["strategy_context"] == {"tp_pct": 0.08, "sl_pct": 0.15}
     assert hint["position_label"] == "NG_ATM_CE_310"
+    assert lifecycle.position_quote_symbols() == {req.symbol}
+    [record] = lifecycle.list_position_records()
+    lifecycle.force_clear_position_record(scope_key=record.ownership_key, reason="test_flat")
+    assert lifecycle.position_quote_symbols() == set()
 
 
 def test_order_lifecycle_immediate_fill_projects_position_into_state_store(monkeypatch):

@@ -932,10 +932,11 @@ def test_build_hub_positions_snapshot_resolves_ltp_from_dashboard_label(monkeypa
     )
 
     monkeypatch.setattr(server, "get_hub_runtime", lambda: runtime)
+    mark_time = datetime(2026, 11, 27, 16, 3, tzinfo=timezone.utc)
     monkeypatch.setattr(
         server.dashboard_bus,
-        "get_last_price_for_instrument",
-        lambda **kwargs: 27.75 if kwargs.get("symbol") == "NATURALGAS24MAR26310CE" else None,
+        "get_last_tick_for_instrument",
+        lambda **kwargs: {"price": 27.75, "ts": mark_time} if kwargs.get("symbol") == "NATURALGAS24MAR26310CE" else None,
     )
 
     rows = server._build_hub_positions_snapshot()
@@ -943,6 +944,7 @@ def test_build_hub_positions_snapshot_resolves_ltp_from_dashboard_label(monkeypa
     assert len(rows) == 1
     assert rows[0]["side"] == "SELL"
     assert rows[0]["ltp"] == 27.75
+    assert rows[0]["mark_ts"] == mark_time.isoformat()
 
 
 def test_build_hub_positions_snapshot_filters_by_admin_entitlement(monkeypatch):
@@ -1021,8 +1023,8 @@ def test_build_hub_pnl_snapshot_aggregates_open_and_realized_pnl(monkeypatch):
     monkeypatch.setattr(server, "get_hub_runtime", lambda: runtime)
     monkeypatch.setattr(
         server.dashboard_bus,
-        "get_last_price_for_instrument",
-        lambda **kwargs: 27.75 if kwargs.get("symbol") == "NATURALGAS24MAR26310CE" else None,
+        "get_last_tick_for_instrument",
+        lambda **kwargs: {"price": 27.75} if kwargs.get("symbol") == "NATURALGAS24MAR26310CE" else None,
     )
 
     rows = server._build_hub_positions_snapshot()

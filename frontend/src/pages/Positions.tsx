@@ -213,6 +213,7 @@ function mapHubPositionToPosition(row: HubPosition): Position {
     product_type: row.product_type,
     side: row.side,
     ltp: row.ltp ?? undefined,
+    mark_ts: row.mark_ts,
     unrealized_pnl: backendUnrealized ?? computedUnrealized,
   };
 }

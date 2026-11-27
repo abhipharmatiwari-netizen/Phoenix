@@ -91,6 +91,11 @@ def load_scrip_master() -> pd.DataFrame:
     return df
 
 
+def get_cached_scrip_master() -> Optional[pd.DataFrame]:
+    """Return the loaded master without network or disk I/O."""
+    return _SCRIP_MASTER_CACHE["df"]
+
+
 def _prune_old_scrip_master_files(cache_dir: Path, *, keep_days: int = 7) -> None:
     """Delete scrip_master_{date}.json files older than keep_days to prevent unbounded growth."""
     import time as _time
