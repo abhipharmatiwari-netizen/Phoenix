@@ -41,6 +41,7 @@ from app.core.degraded_scope_manager import degraded_scope_manager, DegradedReas
 from app.core.position_sync import sync_positions_with_broker
 from app.core.signal_metrics import get_labeled_metrics, get_signal_summary_metrics
 from app.core.startup_config_validator import validate_startup_config
+from app.core.underlyings import canonical_underlying_key
 from app.core.identifiers import StrategyId, TenantId, BrokerAccountId
 from app.brokers.base import (
     OrderRequest,
@@ -4443,6 +4444,41 @@ def stream_multi_instruments(
             payload["ohlc"] = dict(ohlc)
         return payload
 
+    def _dispatch_strategy_ticks(
+        label: str,
+        ltp: float,
+        ts: datetime,
+        meta: dict,
+        *,
+        position_only: bool = False,
+    ) -> None:
+        underlying = instrument_state["label_to_underlying"].get(label, label)
+        for strat in strategies:
+            strategy = strat["instance"]
+            strategy_underlying = strat["underlying"]
+            if position_only:
+                if not isinstance(strategy, Ema20Strategy):
+                    continue
+                if canonical_underlying_key(strategy_underlying) != meta.get("underlying"):
+                    continue
+            elif strategy_underlying != underlying:
+                continue
+            if not strategy_switch.is_enabled(strat["name"]):
+                continue
+            if not instrument_controller.is_strategy_allowed(
+                strategy_underlying, strat["name"]
+            ):
+                continue
+            if not _is_strategy_selected(strategy_underlying, strat["name"]):
+                continue
+            if _is_strict_target_strategy(strat["name"]) and _strict_cutoff_reached(ts):
+                continue
+            signal_metrics.mark_signal_checked()
+            if isinstance(strategy, Ema20Strategy):
+                strategy.on_tick(label, ltp, quote_meta=meta)
+            else:
+                strategy.on_tick(label, ltp)
+
     # Process tick data, update indicators, and run strategies.
     def _process_tick_message(message: dict, *, enqueued_mono: Optional[float] = None):
         if enqueued_mono is not None:
@@ -4555,8 +4591,9 @@ def stream_multi_instruments(
                 symbol=str(tick_symbol) if tick_symbol else None,
             )
 
-        # Only the active universe drives indicator and strategy dispatch.
+        # Retained quotes can manage EMA20 exits without feeding entry indicators.
         if position_quote is not None:
+            _dispatch_strategy_ticks(label, ltp, ts, position_quote, position_only=True)
             return
 
         # RISK-5.4: Feed India VIX tick into circuit breaker for volatility protection.
@@ -4664,22 +4701,7 @@ def stream_multi_instruments(
             # logger.debug(f"📈 [ENGINE] Updating indicator engine for {label}: {ltp}")
             engine.update_from_tick(label, ltp, timestamp=ts)
             
-            for strat in strategies:
-                if not strategy_switch.is_enabled(strat["name"]):
-                    continue
-                if not instrument_controller.is_strategy_allowed(
-                    strat["underlying"], strat["name"]
-                ):
-                    continue
-                if not _is_strategy_selected(strat["underlying"], strat["name"]):
-                    continue
-                if strat.get("underlying") != underlying_label:
-                    continue
-                if _is_strict_target_strategy(strat.get("name")) and _strict_cutoff_reached(ts):
-                    continue
-                signal_metrics.mark_signal_checked()
-                # logger.debug(f"📋 [STRATEGY] {strat['name']} on_tick({label}, {ltp})")
-                strat["instance"].on_tick(label, ltp)
+            _dispatch_strategy_ticks(label, ltp, ts, meta or {"token": token})
             try:
                 _maybe_profit_sweep(ts)
             except Exception as exc:

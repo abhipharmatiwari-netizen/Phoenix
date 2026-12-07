@@ -9,6 +9,7 @@ from app.brokers.base import (
     OrderResponse,
     OrderSide,
     OrderType,
+    Position,
     ProductType,
     TimeInForce,
 )
@@ -16,6 +17,64 @@ from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.dashboard_bus import dashboard_bus
 from app.orders.interceptors import OrderInterceptor
 from app.orders.router import OrderRouter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "qty, product, expected",
+    [
+        (0, ProductType.INTRADAY, "exit_order_missing_position_evidence"),
+        (-1, ProductType.CARRY_FORWARD, "exit_order_missing_position_evidence"),
+        (1, ProductType.INTRADAY, "exit_order_not_reducing_current_position"),
+        (-1, ProductType.INTRADAY, "ok"),
+    ],
+)
+async def test_shadow_exit_requiring_position_evidence_checks_each_route(
+    monkeypatch, qty, product, expected
+):
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    symbol = "NIFTY08DEC2625700CE"
+    monkeypatch.setattr(
+        dashboard_bus, "resolve_instrument_meta", lambda **_: {"lot_size": 65}
+    )
+    runner = MagicMock()
+    runner.is_running = True
+    runner.place_order = AsyncMock(
+        return_value=OrderResponse("shadow-order", "FILLED", "ok", 65, 100.0)
+    )
+    hub = MagicMock()
+    hub.get_runner.return_value = runner
+    state_store = MagicMock()
+    state_store.get_balance.return_value = None
+    state_store.get_positions.return_value = (
+        [Position(symbol, qty * 65, 100.0, product)] if qty else []
+    )
+    router = OrderRouter(
+        hub=hub, capital_engine=None, risk_engine=None, profit_engine=None,
+        state_store=state_store, interceptors=(),
+    )
+    _, response = await router.submit_order(
+        tenant_id=TenantId("tenant-1"),
+        broker_account_id=BrokerAccountId("account-1"),
+        strategy_id=StrategyId("ema20_strategy"),
+        order_req=OrderRequest(
+            symbol=symbol,
+            quantity=1,
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            product_type=ProductType.INTRADAY,
+            time_in_force=TimeInForce.DAY,
+            purpose=OrderPurpose.EXIT,
+            require_position_evidence=True,
+        ),
+    )
+
+    assert response.message == expected
+    if expected == "ok":
+        runner.place_order.assert_awaited_once()
+        assert runner.place_order.await_args.args[0].quantity == 65
+    else:
+        runner.place_order.assert_not_awaited()
 
 
 @pytest.mark.asyncio

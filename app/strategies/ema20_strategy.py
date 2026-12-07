@@ -13,6 +13,7 @@ from app.strategies.base import BaseStrategy
 from app.core.position_flat_registry import position_flat_registry
 from app.core.signal_metrics import get_labeled_metrics
 from app.core.underlyings import canonical_underlying_key, underlying_lookup_candidates
+from app.core.universe_builder import normalize_historical_exchange
 from app.config.boot_config import StrategyValueResolver
 from app.core.lot_size import lot_size_for_symbol_optional
 from app.orders.strategy_bridge import place_order_via_bridge
@@ -362,7 +363,7 @@ class Ema20Strategy(BaseStrategy):
         self._risk_sync_grace_seconds = (
             max(5.0, float(sync_grace_cfg)) if sync_grace_cfg is not None else 30.0
         )
-        # PHX#199: per-label pending-exit guard. Maps option_label -> monotonic
+        # PHX#199: per-contract pending-exit guard. Maps broker symbol to the monotonic
         # timestamp of when the most-recent exit was submitted to the bridge.
         # Survives Ema20Position object replacement (sync_position_from_risk_
         # _manager can restore a fresh Position into _managed_positions while
@@ -371,7 +372,7 @@ class Ema20Strategy(BaseStrategy):
         # 11s later from a re-restored position). Watchdog auto-clears entries
         # older than _pending_exit_max_seconds so a stuck guard cannot
         # permanently block exits.
-        self._pending_exit_by_label: Dict[str, float] = {}
+        self._pending_exit_by_contract: Dict[str, float] = {}
         pending_exit_max_cfg = self._parse_float(
             self._env("EMA20_PENDING_EXIT_MAX_SECONDS", "60")
         )
@@ -557,11 +558,30 @@ class Ema20Strategy(BaseStrategy):
         self.position = positions[0]
         self._apply_restored_strategy_context(self.position.strategy_context)
 
-    def _positions_for_label(self, label: str) -> list["Ema20Position"]:
+    def _positions_for_label(
+        self, label: str, quote_meta: Dict[str, Any]
+    ) -> list["Ema20Position"]:
+        symbol = self._resolve_broker_symbol(quote_meta, "").strip().upper()
+        token = self._resolve_symbol_token(quote_meta)
+        exchange = normalize_historical_exchange(
+            quote_meta.get("exchange") or quote_meta.get("exch_seg")
+        )
+
+        def matches(pos: "Ema20Position") -> bool:
+            held_symbol = (pos.broker_symbol or "").strip().upper()
+            held_exchange = normalize_historical_exchange(pos.exchange)
+            if exchange and held_exchange and exchange != held_exchange:
+                return False
+            if token and pos.symbol_token and token != pos.symbol_token:
+                return False
+            if symbol and held_symbol:
+                return symbol == held_symbol
+            if token and token == pos.symbol_token and exchange and exchange == held_exchange:
+                return True
+            return label == pos.option_label
+
         positions = [
-            pos
-            for pos in self._managed_positions.values()
-            if pos.option_label == label
+            pos for pos in self._managed_positions.values() if matches(pos)
         ]
         positions.sort(key=lambda item: item.entry_time, reverse=True)
         return positions
@@ -599,7 +619,7 @@ class Ema20Strategy(BaseStrategy):
     ) -> bool:
         if source == "entry":
             return False
-        prior_pending = self._pending_exit_by_label.get(label)
+        prior_pending = self._pending_exit_by_contract.get(restored_position.exit_guard_key)
         if prior_pending is None:
             return False
 
@@ -676,11 +696,27 @@ class Ema20Strategy(BaseStrategy):
         candidate_labels: set[str] = set()
         changed = False
         for _entry_ts, label, entry in candidates:
-            candidate_labels.add(label)
             restored_position = self._build_restored_position(label=label, entry=entry)
             if restored_position is None:
                 continue
-            existing = self._managed_positions.get(label)
+            matches = self._positions_for_label(
+                label,
+                {
+                    "symbol": restored_position.broker_symbol,
+                    "token": restored_position.symbol_token,
+                    "exchange": restored_position.exchange,
+                },
+            )
+            existing = matches[0] if matches else None
+            if existing is not None:
+                label = existing.option_label
+                restored_position.option_label = label
+            elif label in self._managed_positions:
+                # A recycled label must not overwrite the pending contract.
+                continue
+            if label in candidate_labels:
+                continue
+            candidate_labels.add(label)
             if self._should_defer_pending_exit_sync(
                 label=label,
                 restored_position=restored_position,
@@ -734,6 +770,11 @@ class Ema20Strategy(BaseStrategy):
                 restored_position.tp_price = float(existing.tp_price)
                 restored_position.entry_time = existing.entry_time
                 restored_position.fill_price_confirmed = existing.fill_price_confirmed
+                restored_position.original_qty = existing.original_qty
+                restored_position.tp1_filled = existing.tp1_filled
+                restored_position.max_favorable_pct = existing.max_favorable_pct
+                restored_position.giveback_armed = existing.giveback_armed
+                restored_position.decay_window_applied = existing.decay_window_applied
                 if existing.strategy_context:
                     restored_position.strategy_context = dict(existing.strategy_context)
             elif source != "entry":
@@ -770,7 +811,7 @@ class Ema20Strategy(BaseStrategy):
         return bool(self._managed_positions)
 
     def _is_matching_restored_position(self, *, label: str, entry: Dict[str, Any]) -> bool:
-        if label not in self.instrument_meta:
+        if label not in self.instrument_meta and not entry.get("tradingsymbol"):
             return False
         if str(entry.get("side") or "").strip().upper() != "SELL":
             return False
@@ -1201,19 +1242,26 @@ class Ema20Strategy(BaseStrategy):
             return 0
         return int((target - now_ist).total_seconds() // 60)
 
-    def on_tick(self, label: str, ltp: float) -> None:
+    def on_tick(
+        self, label: str, ltp: float, *, quote_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
         if not hasattr(self, "last_price"):
             self.last_price = {}
-        self.last_price[label] = ltp
         self.sync_position_from_risk_manager(source="tick")
+        positions = self._positions_for_label(
+            label,
+            quote_meta if quote_meta is not None else self.instrument_meta.get(label, {}),
+        )
+        if label not in self._managed_positions:
+            self.last_price[label] = ltp
+        for pos in positions:
+            self.last_price[pos.option_label] = ltp
         if self._managed_positions and self._is_after_square_off():
-            # force_exit_all(EOD) performs per-position authoritative checks internally;
-            # it skips already-flat labels and only places orders for genuinely open ones.
             self.force_exit_all(reason="EOD", submit_orders=True)
             return
         if label == self.underlying_label and self.ce_label is None:
             self.ce_label = self._select_nearest_option(side="CE", target_price=ltp)
-        for pos in self._positions_for_label(label):
+        for pos in positions:
             if self._exit_in_flight:
                 return
             self._manage_position_tick(pos, ltp)
@@ -2226,7 +2274,9 @@ class Ema20Strategy(BaseStrategy):
         return ts.astimezone(timezone.utc)
 
     # Return: True=open, False=confirmed flat, None=unknown (stale/unreliable state).
-    def _confirm_exit_position_state(self, pos: "Ema20Position") -> Optional[bool]:
+    def _confirm_exit_position_state(
+        self, pos: "Ema20Position", *, require_short: bool = False
+    ) -> Optional[bool]:
         symbol = str(pos.broker_symbol or "").upper()
         if not symbol:
             return None
@@ -2244,7 +2294,7 @@ class Ema20Strategy(BaseStrategy):
                 return None
 
             now_utc = self._now_utc()
-            checked_accounts = 0
+            short_is_open = False
             for route in routes:
                 account_id = route.broker_account_id
                 status = get_positions_status(account_id) or {}
@@ -2256,18 +2306,20 @@ class Ema20Strategy(BaseStrategy):
                 age_seconds = max(0.0, (now_utc - last_ok_ts).total_seconds())
                 if age_seconds > self._exit_confirm_positions_max_age_seconds:
                     return None
-                checked_accounts += 1
-
                 positions = state_store.get_positions(account_id) or []
                 for entry in positions:
                     entry_symbol = str(getattr(entry, "symbol", "") or "").upper()
                     if entry_symbol != symbol:
                         continue
-                    qty = abs(int(getattr(entry, "quantity", 0) or 0))
-                    if qty > 0:
+                    qty = int(getattr(entry, "quantity", 0) or 0)
+                    if not require_short and qty:
                         return True
-            if checked_accounts > 0:
-                return False
+                    if (
+                        qty < 0
+                        and getattr(entry, "product_type", None) == self.product_type
+                    ):
+                        short_is_open = True
+            return short_is_open
         except Exception:
             logger.debug(
                 "[%s] EMA20 exit state confirmation failed; treating broker state as unknown.",
@@ -2425,6 +2477,7 @@ class Ema20Strategy(BaseStrategy):
         *,
         position: Optional["Ema20Position"] = None,
         partial_lots: Optional[int] = None,
+        require_position_evidence: bool = False,
     ) -> None:
         pos = position or self.position
         if not pos:
@@ -2432,15 +2485,14 @@ class Ema20Strategy(BaseStrategy):
         if self._exit_in_flight:
             return
         now_mono = time.monotonic()
-        # PHX#199: per-label pending-exit guard. The global _exit_in_flight
+        # PHX#199: per-contract pending-exit guard. The global _exit_in_flight
         # flag above only blocks synchronous re-entry during the bridge call
         # itself (it is reset in finally:). Without this check, a state-
         # reconciliation exit can fire while the broker has already ACKed the
         # original exit but the fill has not yet propagated back to state_store,
         # producing a duplicate exit that flips the position direction.
-        # Keyed by option_label (not position object) so the guard survives
-        # the Ema20Position being replaced via sync_position_from_risk_manager
-        # while an exit is in flight.
+        # The contract key survives strategy label changes and position
+        # replacement during risk-manager sync.
         #
         # Replay-flag bypass mirroring the entry-cooloff fix (issue #232
         # line 1656): replay/backtest harnesses process historical candles
@@ -2460,7 +2512,8 @@ class Ema20Strategy(BaseStrategy):
         except Exception:  # pragma: no cover - defensive
             in_replay = False
 
-        prior_pending = self._pending_exit_by_label.get(pos.option_label)
+        guard_key = pos.exit_guard_key
+        prior_pending = self._pending_exit_by_contract.get(guard_key)
         if not in_replay and prior_pending is not None:
             age = now_mono - prior_pending
             if age < self._pending_exit_max_seconds:
@@ -2504,7 +2557,7 @@ class Ema20Strategy(BaseStrategy):
                     age,
                     self._pending_exit_max_seconds,
                 )
-                self._pending_exit_by_label[pos.option_label] = now_mono
+                self._pending_exit_by_contract[guard_key] = now_mono
                 return
             # Auto-recover only after broker state confirms the position remains
             # open, or outside LIVE where simulated runtimes may not expose
@@ -2518,7 +2571,7 @@ class Ema20Strategy(BaseStrategy):
                 pos.broker_symbol,
                 reason,
             )
-            self._pending_exit_by_label.pop(pos.option_label, None)
+            self._pending_exit_by_contract.pop(guard_key, None)
         if now_mono < self._exit_circuit_open_until_mono:
             if (
                 now_mono - self._exit_last_alert_mono
@@ -2578,6 +2631,7 @@ class Ema20Strategy(BaseStrategy):
             stop_price=None,
             tag=f"EMA20_EXIT_{reason}",
             purpose=OrderPurpose.EXIT,
+            require_position_evidence=require_position_evidence,
             exchange=exchange,
             symbol_token=str(token) if token is not None else None,
             idempotency_key=self._exit_idempotency_key(
@@ -2595,10 +2649,8 @@ class Ema20Strategy(BaseStrategy):
         )
         routing_kwargs = self._routing_kwargs()
         self._exit_in_flight = True
-        # PHX#199: arm the per-label guard BEFORE the bridge call so a nested
-        # re-entry (or a state-reconciliation exit fired before the bridge
-        # returns) cannot slip past. Keyed by label, not position object.
-        self._pending_exit_by_label[pos.option_label] = now_mono
+        # PHX#199: arm the guard before the bridge call to block re-entrant exits.
+        self._pending_exit_by_contract[guard_key] = now_mono
         try:
             response = place_order_via_bridge(
                 strategy_id=self._strategy_id,
@@ -2606,9 +2658,9 @@ class Ema20Strategy(BaseStrategy):
                 **routing_kwargs,
             )
         except Exception as exc:
-            # PHX#199: clear the per-label guard on failure paths so the
+            # PHX#199: clear the per-contract guard on failure paths so the
             # retry cooldown (_next_exit_retry_mono) can fire the next attempt.
-            self._pending_exit_by_label.pop(pos.option_label, None)
+            self._pending_exit_by_contract.pop(guard_key, None)
             if self._is_transient_exit_exception(exc):
                 broker_state = self._confirm_exit_position_state(pos)
                 if broker_state is False:
@@ -2657,7 +2709,7 @@ class Ema20Strategy(BaseStrategy):
         if status in {"REJECTED", "FAILED", "ERROR"}:
             # PHX#199: broker rejected the exit — clear the guard so the
             # retry cooldown can fire the next attempt.
-            self._pending_exit_by_label.pop(pos.option_label, None)
+            self._pending_exit_by_contract.pop(guard_key, None)
             attempt, wait_s, opened = self._register_exit_failure(
                 now_mono=time.monotonic()
             )
@@ -2710,11 +2762,11 @@ class Ema20Strategy(BaseStrategy):
                 exit_lots=int(exit_lots),
                 final=False,
             )
-            # PHX#199: partial exit succeeded; clear the per-label guard so the
+            # PHX#199: partial exit succeeded; clear the per-contract guard so the
             # next exit on the residual (TP / SL on remaining qty) can fire.
             # The duplicate-exit guard is only needed between FULL-exit
             # submission and fill observation, not after a TP1 partial.
-            self._pending_exit_by_label.pop(pos.option_label, None)
+            self._pending_exit_by_contract.pop(guard_key, None)
             return
         self._emit_exit_attribution(
             pos=pos,
@@ -2807,26 +2859,21 @@ class Ema20Strategy(BaseStrategy):
         if not self._managed_positions:
             return
         if submit_orders:
-            # For EOD exits, check each position individually against the authoritative
-            # source. Only place a close order for positions that are genuinely open;
-            # silently clear any that risk_manager already considers flat.
+            # A missing risk label can still represent an open broker position.
             if reason == "EOD":
-                open_labels, flat_labels = self._partition_managed_by_authority()
-                for label in flat_labels:
-                    logger.info(
-                        "[%s] EMA20 EOD: skipping already-flat label=%s (risk_manager shows flat)",
-                        getattr(self, "env_prefix", "?"), label,
-                    )
-                    self._managed_positions.pop(label, None)
-                if not open_labels:
-                    # Nothing genuinely open — sync state and return
-                    self._sync_primary_position()
-                    self._reset_exit_retry_state()
-                    return
-                for label in open_labels:
-                    pos = self._managed_positions.get(label)
-                    if pos is not None:
+                for pos in list(self._managed_positions.values()):
+                    if self._risk_manager_has_open_label(pos):
                         self._exit_position(reason=reason, position=pos)
+                        continue
+                    broker_state = self._confirm_exit_position_state(pos, require_short=True)
+                    if broker_state is True:
+                        self._exit_position(
+                            reason=reason, position=pos, require_position_evidence=True
+                        )
+                    elif broker_state is False:
+                        self._drop_managed_position(pos.option_label, reason="eod_broker_flat")
+                if not self._managed_positions:
+                    self._reset_exit_retry_state()
             else:
                 for pos in list(self._managed_positions.values()):
                     self._exit_position(reason=reason, position=pos)
@@ -2835,32 +2882,17 @@ class Ema20Strategy(BaseStrategy):
             self._sync_primary_position()
             self._reset_exit_retry_state()
 
-    def _partition_managed_by_authority(self) -> tuple[list[str], list[str]]:
-        """Split managed labels into (open, flat) based on risk_manager.open_positions.
-
-        Returns (open_labels, flat_labels). Positions whose status cannot be
-        determined are placed in open_labels (fail-open: close is risk-reducing).
-        """
+    def _risk_manager_has_open_label(self, pos: "Ema20Position") -> bool:
         rm = getattr(self, "risk_manager", None)
-        if rm is None:
-            # No risk_manager — cannot determine; treat all as open
-            return list(self._managed_positions.keys()), []
         open_pos = getattr(rm, "open_positions", None)
         if open_pos is None:
-            return list(self._managed_positions.keys()), []
-        open_labels: list[str] = []
-        flat_labels: list[str] = []
-        for label in list(self._managed_positions.keys()):
-            entry = open_pos.get(label)
-            if entry and int((entry or {}).get("qty", 0) or 0) > 0:
-                open_labels.append(label)
-            elif label not in open_pos:
-                # Label completely absent from risk_manager → authoritative flat
-                flat_labels.append(label)
-            else:
-                # Entry present but qty == 0 → flat
-                flat_labels.append(label)
-        return open_labels, flat_labels
+            return not self._is_live_trade_mode()
+        entry = open_pos.get(pos.option_label) or {}
+        return (
+            self._positive_int(entry.get("qty")) is not None
+            and str(entry.get("side") or "SELL").upper() == "SELL"
+            and pos in self._positions_for_label(pos.option_label, entry)
+        )
 
     def on_position_flat_by_sync(self, *, label: str, reason: str) -> None:
         """POS_SYNC confirmed flat with STRONG evidence. Clear without placing orders."""
@@ -2943,6 +2975,10 @@ class Ema20Position:
     giveback_armed: bool = False
     # PHX#184: set True once the time-decay window has tightened tp_price.
     decay_window_applied: bool = False
+
+    @property
+    def exit_guard_key(self) -> str:
+        return (self.broker_symbol or "").strip().upper() or self.option_label
 
     def adjust_for_fill_price(
         self,

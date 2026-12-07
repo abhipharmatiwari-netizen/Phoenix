@@ -76,6 +76,8 @@ class OrderRequest:
     contract_key_ref: Optional[str] = None     # serialized contract key for audit trail
     strategy_id: Optional[str] = None          # originating strategy
     account_id: Optional[str] = None           # canonical account scope for exit/audit
+    # Require a matching broker position on every routed account, including in SHADOW.
+    require_position_evidence: bool = False
 
     @property
     def is_exit_order(self) -> bool:

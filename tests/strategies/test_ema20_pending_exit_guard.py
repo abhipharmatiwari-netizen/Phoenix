@@ -23,7 +23,7 @@ during the bridge call itself (a few hundred milliseconds). It did not
 prevent a second ``_exit_position`` invocation after the broker had
 ACKed the first order but before the fill had been observed.
 
-Fix: a per-label guard ``self._pending_exit_by_label: Dict[str, float]``
+Fix: a per-contract guard ``self._pending_exit_by_contract: Dict[str, float]``
 on ``Ema20Strategy``. Set when the exit is submitted; cleared on
 failure paths so retries can fire; left set on success so the next
 ``_exit_position`` call on the same label is suppressed for up to
@@ -194,7 +194,7 @@ def test_first_exit_call_fires_and_arms_pending_guard(monkeypatch):
     strategy._exit_position(reason="SL")
 
     assert len(calls) == 1, "first exit must reach the bridge"
-    assert "NG_ATM_CE_255" in strategy._pending_exit_by_label, (
+    assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract, (
         "pending-exit guard must be armed for the label after the bridge "
         "call returns SUCCESS"
     )
@@ -238,7 +238,7 @@ def test_re_restored_position_cannot_fire_duplicate_exit(monkeypatch):
     # Success path drops the managed position.
     assert "NG_ATM_CE_255" not in strategy._managed_positions
     # ...but the per-label guard remains armed.
-    assert "NG_ATM_CE_255" in strategy._pending_exit_by_label
+    assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract
 
     # Simulate sync_position_from_risk_manager re-restoring the position
     # because state_store still shows -1250 (broker fill not yet propagated).
@@ -275,7 +275,7 @@ def test_pending_exit_blocks_live_risk_sync_re_adoption(monkeypatch):
 
     assert restored is False
     assert "NG_ATM_CE_255" not in strategy._managed_positions
-    assert "NG_ATM_CE_255" in strategy._pending_exit_by_label
+    assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract
 
 
 def test_live_expired_guard_suppresses_retry_when_broker_state_unknown(monkeypatch):
@@ -290,7 +290,7 @@ def test_live_expired_guard_suppresses_retry_when_broker_state_unknown(monkeypat
     _patch_bridge_success(monkeypatch, mod, calls)
 
     strategy._exit_position(reason="SL")
-    strategy._pending_exit_by_label["NG_ATM_CE_255"] = (
+    strategy._pending_exit_by_contract["NATURALGAS22MAY26255CE"] = (
         time.monotonic() - 2.0 * strategy._pending_exit_max_seconds
     )
     _seed_short_position(mod, strategy)
@@ -316,7 +316,7 @@ def test_expired_guard_clears_local_position_when_broker_flat(monkeypatch):
     _patch_bridge_success_with_runtime(monkeypatch, mod, calls, runtime)
 
     strategy._exit_position(reason="SL")
-    strategy._pending_exit_by_label["NG_ATM_CE_255"] = (
+    strategy._pending_exit_by_contract["NATURALGAS22MAY26255CE"] = (
         time.monotonic() - 2.0 * strategy._pending_exit_max_seconds
     )
     _seed_short_position(mod, strategy)
@@ -342,7 +342,7 @@ def test_watchdog_auto_clears_stuck_guard_after_max_seconds(monkeypatch):
     assert len(calls) == 1
 
     # Backdate the guard to look like it has been pending for 2x the max age.
-    strategy._pending_exit_by_label["NG_ATM_CE_255"] = (
+    strategy._pending_exit_by_contract["NATURALGAS22MAY26255CE"] = (
         time.monotonic() - 2.0 * strategy._pending_exit_max_seconds
     )
     # Re-restore so we have a position to exit again.
@@ -378,7 +378,7 @@ def test_failure_response_clears_guard_so_retry_cooldown_can_fire(monkeypatch):
 
     strategy._exit_position(reason="SL")
     assert len(calls) == 1
-    assert "NG_ATM_CE_255" not in strategy._pending_exit_by_label, (
+    assert "NATURALGAS22MAY26255CE" not in strategy._pending_exit_by_contract, (
         "guard must be cleared after broker REJECTED so retry cooldown "
         "can drive the next attempt"
     )
@@ -444,7 +444,7 @@ def test_successful_partial_exit_clears_guard_so_residual_can_exit(monkeypatch):
     assert pos.tp1_filled is True
     # Guard must have been cleared at the partial-exit branch — the next
     # full exit on the residual should fire.
-    assert "NG_ATM_CE_255" not in strategy._pending_exit_by_label
+    assert "NATURALGAS22MAY26255CE" not in strategy._pending_exit_by_contract
 
     # Path B: full exit on residual.
     strategy._exit_position(reason="TP")
@@ -456,7 +456,7 @@ def test_successful_partial_exit_clears_guard_so_residual_can_exit(monkeypatch):
 def test_global_exit_in_flight_flag_does_not_replace_per_label_guard(monkeypatch):
     """Sanity: the per-label guard's behaviour is independent of the
     global _exit_in_flight flag — it keys off
-    self._pending_exit_by_label[label], not the global flag."""
+    self._pending_exit_by_contract[contract], not the global flag."""
     mod, strategy = _make_strategy(monkeypatch)
     _seed_short_position(mod, strategy)
     calls: List[dict] = []
@@ -467,11 +467,11 @@ def test_global_exit_in_flight_flag_does_not_replace_per_label_guard(monkeypatch
     # _exit_in_flight is reset in finally: — it should be False right now.
     assert strategy._exit_in_flight is False
     # But the per-label guard should still be set.
-    assert "NG_ATM_CE_255" in strategy._pending_exit_by_label
+    assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract
 
 
 def test_replay_flag_bypasses_pending_exit_guard(monkeypatch):
-    """Replay-mode regression: ``_pending_exit_by_label`` uses
+    """Replay-mode regression: ``_pending_exit_by_contract`` uses
     ``time.monotonic()`` which does not advance through replayed bars in a
     backtest. Without a replay bypass, the first exit on a label arms the
     guard with the current wall-clock and every subsequent exit attempt on
@@ -496,7 +496,7 @@ def test_replay_flag_bypasses_pending_exit_guard(monkeypatch):
         # First exit fires and arms the guard.
         strategy._exit_position(reason="SL")
         assert len(calls) == 1
-        assert "NG_ATM_CE_255" in strategy._pending_exit_by_label, (
+        assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract, (
             "guard must still be ARMED after success in replay — only the "
             "CHECK is bypassed; the guard itself is unchanged so LIVE "
             "PHX#199 protection is identical when replay flag is off"
@@ -508,7 +508,7 @@ def test_replay_flag_bypasses_pending_exit_guard(monkeypatch):
         _seed_short_position(mod, strategy)
 
         # Second exit on the same label must fire in replay even though
-        # ``_pending_exit_by_label`` still has a recent wall-clock entry.
+        # ``_pending_exit_by_contract`` still has a recent wall-clock entry.
         strategy._exit_position(reason="SL")
         assert len(calls) == 2, (
             "Second same-label exit must fire in replay; the wall-clock "

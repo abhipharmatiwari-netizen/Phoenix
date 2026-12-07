@@ -399,6 +399,14 @@ def _reducible_position_quantity(
     for position in positions or []:
         if not _matches_order_symbol(position, order_req):
             continue
+        if order_req.require_position_evidence:
+            product = (
+                position.get("product_type")
+                if isinstance(position, dict)
+                else getattr(position, "product_type", None)
+            )
+            if product != order_req.product_type:
+                continue
         matched = True
         qty = _position_quantity(position)
         if side == "SELL" and qty > 0:
@@ -1501,7 +1509,7 @@ class OrderRouter:
                     )
                     broker_qty = int(reducible_qty)
                     order_req_exec = replace(order_req_exec, quantity=int(reducible_qty))
-            elif self._is_live_mode:
+            elif self._is_live_mode or order_req_exec.require_position_evidence:
                 log_event(
                     logger,
                     event_type="ORDER_EXIT_REJECTED_NO_POSITION_EVIDENCE",

@@ -3,7 +3,8 @@ import types
 from datetime import datetime, timedelta, timezone
 import pytest
 
-from app.brokers.base import OrderResponse
+from app.brokers.base import OrderResponse, Position, ProductType
+from app.runners.stream_position_quotes import retain_position_quotes
 
 MODULE_PATH = "app.strategies.ema20_strategy"
 CALLABLE_NAMES = ['Ema20Strategy']
@@ -370,6 +371,150 @@ def test_ema20_on_tick_square_off_uses_strategy_clock(monkeypatch):
 
     assert strategy.position is not None
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("position_only", [False, True])
+@pytest.mark.parametrize(
+    "exit_reason, exit_ltp",
+    [("SL", 126.20), ("TRAIL", 86.0), ("GIVEBACK", 92.0)],
+)
+def test_ema20_manages_contract_after_option_label_changes(
+    monkeypatch, position_only, exit_reason, exit_ltp
+):
+    mod = importlib.import_module(MODULE_PATH)
+    entry_label = "NIFTY_ATM_CE_25700"
+    symbol = "NIFTY08DEC2625700CE"
+    original_meta = {
+        "symbol": symbol, "token": "123", "exchange": "NFO",
+        "exchangeType": 2, "lot_size": 65,
+    }
+    trail_buffer = 0.0 if exit_reason == "GIVEBACK" else 0.05
+    strategy = mod.Ema20Strategy(
+        {entry_label: original_meta},
+        env_prefix="NIFTY_",
+        underlying_label="NIFTY_IDX",
+        sl_pct=0.23,
+        tp_pct=0.36,
+        trail_buffer_pct=trail_buffer,
+        trail_trigger_pct=0.15,
+        giveback_pct=0.50,
+        giveback_arm_pct=0.15,
+    )
+    risk = _make_restored_risk_manager(
+        label=entry_label,
+        entry_price=101.95,
+        strategy_name="ema20_strategy",
+        sl_pct=0.23,
+        tp_pct=0.36,
+        trail_buffer_pct=trail_buffer,
+        trail_trigger_pct=0.15,
+    )
+    risk.restored_positions[entry_label].update(
+        underlying="NIFTY", tradingsymbol=symbol, exchange="NFO", lot_size=65
+    )
+    risk.open_positions = risk.restored_positions.copy()
+    strategy.risk_manager = risk
+    strategy.sync_position_from_risk_manager()
+    calls = _patch_bridge(monkeypatch, mod)
+
+    if exit_reason in {"TRAIL", "GIVEBACK"}:
+        strategy.on_tick(entry_label, 80.0)
+        assert strategy.position.giveback_armed
+        assert strategy.position.trail_active == (exit_reason == "TRAIL")
+
+    previous = {entry_label: original_meta}
+    active = {
+        entry_label: {**original_meta, "symbol": "NIFTY15DEC2625700CE", "token": "456"}
+    }
+    quote_label = "NIFTY_ITM_CE_25700"
+    if position_only:
+        held, _, _ = retain_position_quotes(
+            symbols={symbol},
+            active_meta=active,
+            previous_meta=previous,
+            token_labels={"456": entry_label},
+            token_list=[{"exchangeType": 2, "tokens": ["456"]}],
+        )
+        quote_label = symbol
+        quote_meta = held[quote_label]
+        risk.open_positions = {}
+    else:
+        quote_meta = active[quote_label] = previous[entry_label]
+        risk.open_positions = {quote_label: risk.open_positions[entry_label]}
+    strategy.refresh_atm_labels(active)
+
+    strategy.on_tick(entry_label, 150.0)
+    assert calls == []
+    assert list(strategy._managed_positions) == [entry_label]
+
+    strategy.on_tick(quote_label, exit_ltp, quote_meta=quote_meta)
+    order = calls[0]["order_req"]
+    assert order.tag == f"EMA20_EXIT_{exit_reason}"
+    assert order.symbol == symbol
+    assert order.symbol_token == "123"
+    assert order.position_label == entry_label
+    assert order.quantity == 1
+
+    strategy.on_tick(quote_label, exit_ltp, quote_meta=quote_meta)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "snapshot, qty, product, expected",
+    [
+        ("OK", -1, ProductType.INTRADAY, "exit"),
+        ("OK", 0, ProductType.INTRADAY, "flat"),
+        ("OK", 1, ProductType.INTRADAY, "flat"),
+        ("OK", -1, ProductType.CARRY_FORWARD, "flat"),
+        ("ERROR", -1, ProductType.INTRADAY, "defer"),
+        ("STALE", -1, ProductType.INTRADAY, "defer"),
+    ],
+)
+def test_ema20_square_off_checks_broker_when_entry_label_is_missing(
+    monkeypatch, snapshot, qty, product, expected
+):
+    mod, strategy = _make_strategy(monkeypatch, square_off_time="15:20")
+    risk = _make_restored_risk_manager()
+    risk.open_positions = risk.restored_positions.copy()
+    strategy.risk_manager = risk
+    strategy.sync_position_from_risk_manager()
+    risk.open_positions.clear()
+    strategy.refresh_atm_labels({})
+    calls = _patch_bridge(monkeypatch, mod)
+    now = datetime(2025, 1, 1, 10, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(strategy, "_now_utc", lambda: now)
+    monkeypatch.setattr(strategy, "_now_ist", lambda: now.astimezone(mod.IST))
+    status = {
+        "status": "OK" if snapshot == "STALE" else snapshot,
+        "last_ok_ts": (
+            now - timedelta(minutes=5 if snapshot == "STALE" else 0)
+        ).isoformat(),
+    }
+    symbol = strategy.position.broker_symbol
+    runtime = types.SimpleNamespace(
+        routing_table=types.SimpleNamespace(
+            get_routes_for_strategy=lambda _: [
+                types.SimpleNamespace(broker_account_id="A1")
+            ]
+        ),
+        state_store=types.SimpleNamespace(
+            get_positions_status=lambda _: status,
+            get_positions=lambda _: [Position(symbol, qty, 100.0, product)] if qty else [],
+        ),
+    )
+    monkeypatch.setattr(mod, "_get_hub_runtime", lambda: runtime)
+    strategy.on_tick("NG_FUT", 99.0)
+
+    if expected == "exit":
+        assert len(calls) == 1
+        order = calls[0]["order_req"]
+        assert order.tag == "EMA20_EXIT_EOD"
+        assert order.position_label == "NG_ATM_CE_100"
+        assert order.symbol == symbol
+        assert order.require_position_evidence
+    else:
+        assert calls == []
+    assert (strategy.position is not None) == (expected == "defer")
 
 
 def test_ema20_exit_uses_entry_broker_symbol_when_meta_symbol_missing(monkeypatch):
