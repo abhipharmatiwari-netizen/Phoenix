@@ -1,7 +1,7 @@
 # strategy_env.yaml
 
 ng:
-  enabled: true
+  enabled: false
   signal_timeframe: 300
   min_atr: 2.0
   rsi_upper: 75.0
@@ -849,7 +849,7 @@ instruments:
     enabled: false
     allowed_strategies: ["ema20_strategy"]
   NG_FUT:
-    enabled: true
+    enabled: false
     allowed_strategies: ["ema20_strategy"]
 
 strategy_selection:
