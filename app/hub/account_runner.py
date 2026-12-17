@@ -128,6 +128,7 @@ class AccountRunner:
             float(os.getenv("ORDERS_SYNC_INTERVAL_SECONDS", "90")),
         )
         self._last_orders_sync_ts = 0.0
+        self._post_trade_until = 0.0
 
         self._broker_account_id: BrokerAccountId = broker_account.broker_account_id
 
@@ -282,6 +283,26 @@ class AccountRunner:
 
     # ---------- Internal loop ----------
     # Main loop: login, then periodically sync balance/positions/orders.
+    def request_post_trade_sync(self) -> None:
+        """Temporarily shorten snapshot cadence after an acknowledged submission."""
+        self._post_trade_until = time.monotonic() + 20.0
+
+    async def _poll_after_submission(self) -> None:
+        # Use the existing runner and its broker backoff. Never submit or
+        # retry an order here. Keep balance polling at its normal cadence.
+        deadline = time.monotonic() + self._poll_interval
+        while self._running:
+            now = time.monotonic()
+            if now < self._post_trade_until:
+                if now - self._last_orders_sync_ts >= 5.0:
+                    await self._sync_orders()
+                if now - self._last_positions_sync_ts >= 5.0:
+                    await self._sync_positions()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(1.0, remaining))
+
     async def _run(self) -> None:
         try:
             while self._running:
@@ -304,7 +325,7 @@ class AccountRunner:
                     await self._sync_orders()
                     self._last_orders_sync_ts = time.monotonic()
                 self._maybe_emit_shadow_heartbeat(time.monotonic())
-                await asyncio.sleep(self._poll_interval)
+                await self._poll_after_submission()
         except asyncio.CancelledError:
             logger.debug("AccountRunner loop cancelled for %s", self.broker_account_id)
         except Exception as exc:
@@ -401,7 +422,8 @@ class AccountRunner:
     async def _sync_positions(self, *, force: bool = False) -> None:
         backoff = self._positions_backoff()
         now = time.monotonic()
-        if (not force) and (now - self._last_positions_sync_ts < self._positions_interval):
+        interval = 5.0 if now < self._post_trade_until else self._positions_interval
+        if (not force) and (now - self._last_positions_sync_ts < interval):
             return
 
         now = time.monotonic()
@@ -713,8 +735,10 @@ class AccountRunner:
         try:
             if not force:
                 now = time.monotonic()
-                if now - self._last_orders_sync_ts < self._orders_interval:
+                interval = 5.0 if now < self._post_trade_until else self._orders_interval
+                if now - self._last_orders_sync_ts < interval:
                     return
+            self._last_orders_sync_ts = time.monotonic()
             orders = await self._broker_client.get_orders()
             self._last_orders = orders
             self._last_orders_sync_ts = time.monotonic()

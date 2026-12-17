@@ -34,6 +34,18 @@ def _build_client(fake_order_client: _FakeOrderClient) -> AngelBrokerClient:
     return client
 
 
+@pytest.mark.asyncio
+async def test_dropped_order_book_get_reconnects_once_without_submission():
+    from unittest.mock import Mock
+
+    fake = _FakeOrderClient([])
+    fake.get_order_book = Mock(side_effect=[BrokenPipeError(), {"status": True, "data": []}])
+    client = _build_client(fake)
+    assert await client.get_orders() == []
+    assert fake.get_order_book.call_count == 2
+    assert fake.calls == 0
+
+
 def _build_request() -> OrderRequest:
     return OrderRequest(
         symbol="NIFTY24APR22000CE",

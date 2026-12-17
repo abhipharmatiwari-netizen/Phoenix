@@ -67,6 +67,8 @@ def acquire(key: str) -> None:
 rate_limiter.set_limit("loginByPassword", 1, 1)  # 1 req/sec
 rate_limiter.set_limit("generateTokens", 1, 1)  # 1 req/sec
 rate_limiter.set_limit("quote", 1, 10)  # 10 req/sec
+# Pace the daily history burst separately from tick processing and order traffic.
+rate_limiter.set_limit("dailyLevels", 1, 1)
 rate_limiter.set_limit("placeOrder", 1, 9)  # 9 req/sec
 rate_limiter.set_limit("logout", 1, 1)  # 1 req/sec
 rate_limiter.set_limit("getRMS", 1, 2)  # 2 req/sec

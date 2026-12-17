@@ -29,6 +29,7 @@ class TradeEvent:
     fees: float = 0.0
     product_type: str | None = None
     match_account_position: bool = False
+    reduce_only: bool = False
 
     @property
     def position_key(self) -> str:

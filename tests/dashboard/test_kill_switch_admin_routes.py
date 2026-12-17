@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from app.core.degraded_scope_manager import DegradedReason, degraded_scope_manager
 from app.dashboard import admin_routes
 from app.dashboard.admin_routes import (
     KillSwitchDurableRepairRequest,
@@ -18,6 +19,21 @@ from app.dashboard.admin_routes import (
 )
 from app.dashboard.auth import AdminContext, AdminRole
 from app.risk.kill_switch import KillSwitchManager, KillSwitchScope, KillSwitchState
+
+
+@pytest.fixture(autouse=True)
+def _isolated_position_authority(monkeypatch):
+    # The fake account must not inherit degraded positions from other tests.
+    monkeypatch.setattr(degraded_scope_manager, "_scopes", {})
+
+
+def test_degraded_scope_still_blocks_clear(monkeypatch):
+    _patch_runtime(monkeypatch, _runtime(ksm=KillSwitchManager(audit_fn=lambda **kw: None)))
+    degraded_scope_manager.enter_degraded(
+        scope_key="test-blocked", reason=DegradedReason.LIFECYCLE_STUCK
+    )
+    blockers = admin_routes._collect_position_authority_clear_failures(fail_closed=True)
+    assert any("test-blocked" in reason for reason in blockers)
 
 
 def _admin() -> AdminContext:

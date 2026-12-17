@@ -9,6 +9,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 import logging
+import math
 import threading
 from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -2966,34 +2967,53 @@ class PositionTrailingLockEngine:
                 hydrated_count=hydrated_count,
             )
 
+    def on_position_closed(self, ctx: Any) -> None:
+        """Clear the previous position's peak on a matched full fill, including async fills."""
+        key = (str(ctx.tenant_id), str(ctx.broker_account_id), ctx.symbol)
+        with self._submission_guard_lock:
+            marker = self._inflight_markers.get(key)
+            if marker and marker[0] == ctx.broker_order_id:
+                self._clear_inflight_marker(
+                    tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+                    symbol=ctx.symbol,
+                )
+            self.manager.reset_position(*key)
+
+    def _position_for_trailing(self, tenant_id: Any, account_id: Any, pos: Any) -> Any:
+        """Scope the valuation and owner to the same confirmed entry."""
+        lifecycle = getattr(self.order_router, "_order_lifecycle", None)
+        lookup = getattr(lifecycle, "trailing_basis", None)
+        if not callable(lookup):
+            return pos
+        contract, _ = derive_contract_key_from_position(pos)
+        if contract is None:
+            return pos
+        qty = int(_position_value(pos, "quantity") or 0)
+        basis = lookup(tenant_id=tenant_id, broker_account_id=account_id,
+                       contract_key=contract, quantity=qty)
+        if basis is None:
+            return pos
+        price, owner = basis
+        if not math.isfinite(price) or price <= 0 or not owner:
+            return None
+        # Do not change the broker snapshot shared with other consumers.
+        scoped = dict(pos) if isinstance(pos, dict) else dict(vars(pos))
+        scoped.update(avg_price=price, owner_strategy_id=owner)
+        return scoped
+
     @staticmethod
     def _compute_unrealized_pnl(pos: Any, symbol: str) -> Optional[float]:
         """Compute live unrealized PnL using the LTP cache + position avg_price.
 
         Returns None if LTP is unavailable (skip evaluation rather than treat as 0).
         """
-        try:
-            qty = int(_position_value(pos, "quantity") or 0)
-        except (TypeError, ValueError):
-            return None
-        if qty == 0:
-            return None
-        avg_price = _position_value(pos, "avg_price")
-        if avg_price is None:
-            avg_price = _position_value(pos, "average_price")
-        if avg_price is None:
-            return None
-        try:
-            avg_f = float(avg_price)
-        except (TypeError, ValueError):
-            return None
         token = _position_symbol_token(pos)
         ltp = dashboard_bus.get_last_price_for_instrument(symbol=symbol, token=token)
         if ltp is None and symbol:
             ltp = dashboard_bus.get_last_price(symbol)
         if ltp is None:
             return None
-        return float((float(ltp) - avg_f) * qty)
+        return PositionTrailingLockEngine._compute_unrealized_pnl_from_price(pos, ltp)
 
     @staticmethod
     def _compute_unrealized_pnl_from_price(
@@ -3011,7 +3031,11 @@ class PositionTrailingLockEngine:
         if avg_price is None:
             return None
         try:
-            return float((float(price) - float(avg_price)) * qty)
+            mark, basis = float(price), float(avg_price)
+            if not (math.isfinite(mark) and math.isfinite(basis) and mark > 0 and basis > 0):
+                return None
+            value = (mark - basis) * qty
+            return value if math.isfinite(value) else None
         except (TypeError, ValueError):
             return None
 
@@ -3291,6 +3315,9 @@ class PositionTrailingLockEngine:
                 pos=pos,
                 symbol=symbol,
             ):
+                continue
+            pos = self._position_for_trailing(tenant_id, broker_account_id, pos)
+            if pos is None:
                 continue
             unrealized = self._compute_unrealized_pnl_from_price(pos, price)
             if unrealized is None:
@@ -3617,6 +3644,9 @@ class PositionTrailingLockEngine:
             ):
                 continue
             live_symbols.add(symbol)
+            pos = self._position_for_trailing(tenant_id, broker_account_id, pos)
+            if pos is None:
+                continue
             unrealized = self._compute_unrealized_pnl(pos, symbol)
             if unrealized is None:
                 # No LTP yet — skip; will reattempt next cycle.

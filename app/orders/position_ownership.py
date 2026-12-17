@@ -2284,6 +2284,12 @@ class PositionOwnershipStore:
                     continue
                 if known_net == broker_net and unknown_net == 0:
                     continue
+                # A position snapshot can lead the order snapshot. Preserve
+                # the pending owner until the fill applies its signed delta.
+                # Otherwise the same units are counted as UNKNOWN and again
+                # as a fill. The pending lock still prevents competing entries.
+                if entry.pending_by_strategy and not unknown_net and not known_net:
+                    continue
                 entry.net_by_strategy.clear()
                 entry.unknown_net_qty = broker_net
                 self._cleanup_entry(entry)

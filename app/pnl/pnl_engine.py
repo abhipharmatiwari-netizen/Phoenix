@@ -33,6 +33,7 @@ from datetime import datetime, date, timezone
 from threading import RLock
 from typing import Optional, Any
 import logging
+import math
 import os
 from zoneinfo import ZoneInfo
 
@@ -264,6 +265,13 @@ class PnLEngine:
                 event.tenant_id, event.broker_account_id, event.strategy_id
             )
             self._reset_if_new_day(snap, event.trade_time)
+            if event.reduce_only:
+                basis = snap.open_positions.get(event.position_key)
+                if (basis is None or basis.qty * event.qty >= 0
+                        or abs(event.qty) > abs(basis.qty)
+                        or not math.isfinite(basis.average_price) or basis.average_price <= 0):
+                    logger.warning("PnL exit has no matching opening basis; reconciliation required")
+                    return 0.0
             snap.cash_flow -= event.qty * event.price + event.fees
             realized_before = snap.realized_pnl
             self._apply_fill_to_basis(snap, event)

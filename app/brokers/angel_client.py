@@ -1573,7 +1573,13 @@ class AngelBrokerClient(BrokerClient):
             raise AngelBrokerError(f"orders fetch cooldown active ({remaining:.1f}s)")
 
         try:
-            raw = await self._call(self._order_client.get_order_book)
+            try:
+                raw = await self._call(self._order_client.get_order_book)
+            except (BrokenPipeError, ConnectionResetError):
+                # A dropped read-only GET at startup otherwise stalls readiness
+                # until the next poll. Reconnect once through the same limiter.
+                await asyncio.sleep(0.5)
+                raw = await self._call(self._order_client.get_order_book)
             orders = self._parse_orders(raw)
             self._last_orders = orders
             # Cache fresh orders for use during cooldowns

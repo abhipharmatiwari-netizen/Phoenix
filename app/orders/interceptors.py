@@ -861,6 +861,17 @@ class PositionOwnershipInterceptor:
         ctx.position_ownership_contract_text = contract_text
         ctx.position_ownership_unknown_reason = unknown_reason
 
+        if contract_key is not None and not ctx.is_exit_order:
+            from app.core.degraded_scope_manager import degraded_scope_manager
+
+            prefix = f"{ctx.tenant_id}:{ctx.broker_account_id}:"
+            suffix = f":{contract_key.product_type}:{contract_key.as_storage_key()}"
+            if any(
+                scope.scope_key.startswith(prefix) and scope.scope_key.endswith(suffix)
+                for scope in degraded_scope_manager.active_scopes()
+            ):
+                return _rejected_response("position_authority_degraded: entry blocked for contract")
+
         if (
             contract_key is not None
             and getattr(ctx.order_req, "purpose", None) == OrderPurpose.ENTRY

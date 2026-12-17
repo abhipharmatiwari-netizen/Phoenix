@@ -32,7 +32,7 @@ from app.risk.profit_engine import ProfitEngine
 from app.pnl.pnl_engine import PnLEngine
 from app.pnl.state_store import build_pnl_state_store
 from app.pnl.profit_engine import ProfitEngine as SweepProfitEngine
-from app.pnl.profit_lock import ProfitLockManager
+from app.pnl.profit_lock import PostgresProfitLockBackend, ProfitLockManager
 from app.pnl.position_trailing_lock import (
     PositionTrailingLockManager,
     PostgresPositionTrailingLockBackend,
@@ -76,6 +76,16 @@ def _runtime_app_env() -> str:
 
 def _runtime_trade_mode() -> str:
     return str(os.getenv("TRADE_MODE", "PAPER") or "PAPER").strip().upper() or "PAPER"
+
+
+def _build_profit_lock_manager(settings: Any) -> ProfitLockManager:
+    # Only LIVE may read or update a real account's same-day high-water mark.
+    backend = None
+    if _runtime_trade_mode() == "LIVE" and settings.profit_lock_enabled:
+        backend = PostgresProfitLockBackend(dsn=get_sweep_state_dsn(settings))
+    return ProfitLockManager(
+        default_time_zone=settings.default_time_zone, backend=backend
+    )
 
 
 def _requires_durable_sweep_state() -> bool:
@@ -347,9 +357,7 @@ class HubRuntime:
             external_fill_reconciler=self.external_fill_reconciler,
         )
         self.state_store: StateStore = self.hub.state_store
-        self.profit_lock_manager = ProfitLockManager(
-            default_time_zone=self.settings.default_time_zone
-        )
+        self.profit_lock_manager = _build_profit_lock_manager(self.settings)
         self.profit_engine = ProfitEngine(
             self.pnl_engine,
             state_store=self.state_store,
@@ -363,6 +371,12 @@ class HubRuntime:
             submission_outbox=self.order_submission_outbox,
             clock=self.clock,
         )
+        def _refresh_after_submission(account_id: Any) -> None:
+            runner = self.hub.get_runner(account_id)
+            if runner is not None:
+                runner.request_post_trade_sync()
+
+        self.order_lifecycle.on_order_activity = _refresh_after_submission
         from app.orders.position_authority_recovery import (
             auto_recover_broker_flat_zero_qty_records,
         )
@@ -513,6 +527,10 @@ class HubRuntime:
                     dsn=get_sweep_state_dsn(self.settings)
                 )
             except Exception as exc:
+                if self.settings.position_trailing_lock_enabled:
+                    raise RuntimeError(
+                        "LIVE trailing profit lock requires durable position peaks"
+                    ) from exc
                 logger.warning(
                     "position_trailing_lock: Postgres backend init failed; "
                     "trailing lock will run with in-memory state only: %s",
@@ -544,6 +562,19 @@ class HubRuntime:
                 # bookkeeping that touches the backend interface still
                 # works; the engine's ``inflight_disabled`` flag is the
                 # actual gate that prevents broker submissions.
+        if _live:
+            logger.info(
+                "startup.profit_protection account_lock=%s account_backend=%s "
+                "position_lock=%s tick=%s peak_backend=%s inflight_backend=%s "
+                "inflight_disabled=%s",
+                self.settings.profit_lock_enabled,
+                type(self.profit_lock_manager._backend).__name__,
+                self.settings.position_trailing_lock_enabled,
+                self.settings.position_trailing_lock_tick_enabled,
+                type(position_trailing_backend).__name__,
+                type(position_trailing_inflight_backend).__name__,
+                _inflight_disabled_in_live,
+            )
         self.position_trailing_lock_manager = PositionTrailingLockManager(
             default_time_zone=self.settings.default_time_zone,
             backend=position_trailing_backend,
@@ -571,6 +602,7 @@ class HubRuntime:
             # exits for the lifetime of the process.
             inflight_disabled=_inflight_disabled_in_live,
         )
+        self.order_lifecycle.on_position_closed = self.position_trailing_lock_engine.on_position_closed
 
     def audit_position_avg_price_corruption(self) -> dict:
         """Issue #226: scan all account-scoped position views for the

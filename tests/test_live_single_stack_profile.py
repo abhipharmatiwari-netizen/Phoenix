@@ -34,6 +34,25 @@ def test_live_compose_enables_pending_lock_persistence():
     assert 'OWNERSHIP_PERSIST_PENDING_LOCKS: "true"' in text
 
 
+def test_desktop_live_profit_and_loss_guards():
+    env = yaml.safe_load(_read_text(LIVE_COMPOSE_PATH))["services"]["backend"]["environment"]
+    for flag in (
+        "ENABLE_RISK_CHECKS", "RISK_ENABLE_DAILY_LOSS",
+        "RISK_INCLUDE_UNREALIZED_IN_DAILY_LOSS", "RISK_FAIL_CLOSED_ON_MISSING_PNL",
+        "ENABLE_PROFIT_CHECKS", "PROFIT_ENABLE_DAILY_TARGET",
+        "PROFIT_BLOCK_NEW_ORDERS_ON_TARGET", "PROFIT_LOCK_ENABLED",
+        "PROFIT_SWEEP_ENABLED", "PROFIT_SIMPLE_ENABLED",
+        "POSITION_TRAILING_LOCK_ENABLED", "POSITION_TRAILING_LOCK_TICK_ENABLED",
+    ):
+        assert env[flag] == "true", flag
+    assert env["RISK_FAIL_OPEN_ON_MISSING_PNL"] == "false"
+    assert env["RISK_MAX_DAILY_LOSS"].startswith("${RISK_MAX_DAILY_LOSS:?")
+    assert float(env["POSITION_TRAILING_LOCK_FLOOR_INR"]) > 0
+    for flag in ("PROFIT_LOCK_GIVEBACK_PCT", "POSITION_TRAILING_LOCK_GIVEBACK_PCT"):
+        assert 0 < float(env[flag]) < 1
+    assert float(env["POSITION_TRAILING_LOCK_INFLIGHT_MAX_SECONDS"]) >= 90
+
+
 def test_live_compose_sets_non_empty_hub_instance_name_default():
     text = _read_text(LIVE_COMPOSE_PATH)
     match = re.search(

@@ -1,0 +1,8 @@
+# Layer over docker-compose.live.single.yml in the same Docker Desktop project.
+# Check all enabled accounts and their active subscriptions are SHADOW first.
+# Keep the same leader lease, Postgres, secret mounts, and loopback dashboard.
+services:
+  backend:
+    environment:
+      TRADE_MODE: "SHADOW"
+      REQUIRE_LIVE_TRADE_MODE: "false"

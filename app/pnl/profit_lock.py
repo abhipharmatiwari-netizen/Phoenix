@@ -147,9 +147,6 @@ class PostgresProfitLockBackend:
                 last_update_ts=row[3],
                 last_exit_attempt_ts=row[4],
             )
-        except Exception:
-            logger.exception("profit_lock: failed to load state for %s/%s", tenant_id, broker_account_id)
-            return None
         finally:
             conn.close()
 

@@ -272,6 +272,24 @@ The single-file Compose manifest wires the required LIVE settings directly into 
 - `ENABLE_EOD_EXIT=true`
 - `RISK_STATE_PATH=/app/state/risk_positions.json` — risk restart-helper persisted to the `/app/state` volume, separate from the log volume
 
+### Profit and loss checks for the Desktop backend
+
+- Confirm the account-specific `RISK_MAX_DAILY_LOSS` matches the approved
+  deployment value. It takes precedence over the strategy YAML fallback.
+  The loss guard includes unrealized P&L. Intraday drawdown is a separate
+  threshold from `RISK_MAX_INTRADAY_DRAWDOWN` or the strategy YAML.
+- The account lock uses realized P&L. After `PROFIT_DAILY_TARGET` is
+  reached, the entry guard blocks new entries. The SIMPLE sweep checks
+  the higher of the target and 90% of the recorded peak.
+- The per-position lock watches matching ticks and the periodic hub sweep.
+  It arms at ₹500 of peak unrealized profit and requests an exit below
+  90% of that peak. These are decision thresholds. Actual fills can differ.
+- In LIVE, check the `startup.profit_protection` log for PostgreSQL
+  account, position and inflight backends with `inflight_disabled=False`.
+  Verify that `/admin/runners` shows the intended account running in
+  LIVE and that its active subscription agrees. The dashboard's global
+  mode alone cannot establish which broker client is running.
+
 ### §133 / Issue #388 - State and log volume paths
 
 `start-docker-secretstore.ps1` defaults `PHOENIX_STATE_HOST_PATH` and

@@ -2490,7 +2490,7 @@ async def refresh_daily_levels(
 ) -> DailyLevelsRefreshResponse:
     ctx.require_role(AdminRole.OPERATOR)
     check_rate_limit(request)
-    ok = refresh_daily_levels_cache()
+    ok = await asyncio.to_thread(refresh_daily_levels_cache)
     emit_audit_event(
         actor=ctx.caller,
         action="refresh_daily_levels",

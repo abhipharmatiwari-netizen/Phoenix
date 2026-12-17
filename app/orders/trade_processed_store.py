@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 
 class ProcessedTradeStore(Protocol):
+    def is_processed(self, broker_account_id: BrokerAccountId, broker_order_id: str) -> bool: ...
+
     # Atomically claim a processed marker. Returns True only for first claim.
     def claim_processed(
         self,
@@ -39,6 +41,9 @@ class InMemoryProcessedTradeStore:
     # In-process fallback (non-durable), mainly for local runs.
     def __init__(self) -> None:
         self._seen: set[tuple[str, str]] = set()
+
+    def is_processed(self, broker_account_id: BrokerAccountId, broker_order_id: str) -> bool:
+        return (str(broker_account_id), str(broker_order_id)) in self._seen
 
     def claim_processed(
         self,
@@ -86,6 +91,15 @@ class PostgresProcessedTradeStore:
 
     def _conn(self):
         return connect_with_retry(self._dsn, autocommit=True)
+
+    def is_processed(self, broker_account_id: BrokerAccountId, broker_order_id: str) -> bool:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT 1 FROM {self._table} WHERE broker_account_id=%s AND broker_order_id=%s",
+                    (str(broker_account_id), str(broker_order_id)),
+                )
+                return cur.fetchone() is not None
 
     def _ensure_schema(self) -> None:
         sql = f"""
@@ -167,6 +181,9 @@ class FirestoreProcessedTradeStore:
         acc = str(broker_account_id).replace("/", "_")
         oid = str(broker_order_id).replace("/", "_")
         return f"{acc}::{oid}"
+
+    def is_processed(self, broker_account_id: BrokerAccountId, broker_order_id: str) -> bool:
+        return self._collection.document(self._doc_id(broker_account_id, broker_order_id)).get().exists
 
     def claim_processed(
         self,

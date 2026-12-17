@@ -322,12 +322,14 @@ def test_refresh_daily_levels_cache_calls_refresh(monkeypatch):
     class DummyCache:
         def refresh_for_instruments(self, instruments):
             calls.append(",".join(instruments))
+            return len(calls) == 1
 
     mis._daily_levels_state["cache"] = DummyCache()
     mis._daily_levels_state["instruments"] = ["A", "B"]
 
     assert mis.refresh_daily_levels_cache() is True
     assert calls == ["A,B"]
+    assert mis.refresh_daily_levels_cache() is False
 
     mis._daily_levels_state["cache"] = None
     assert mis.refresh_daily_levels_cache() is False

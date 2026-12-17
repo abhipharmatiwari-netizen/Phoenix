@@ -64,7 +64,10 @@ class PositionFlatRegistry:
             except ValueError:
                 pass
 
-    def notify(self, label: str, reason: str) -> None:
+    def notify(
+        self, label: str, reason: str, *, symbol: str | None = None,
+        tenant_id: str | None = None, broker_account_id: str | None = None,
+    ) -> None:
         """Notify all subscribers that a scope label is authoritatively flat.
 
         Exceptions raised by individual callbacks are caught and logged so that
@@ -74,6 +77,16 @@ class PositionFlatRegistry:
             subscribers = list(self._subscribers)
 
         for strategy in subscribers:
+            if symbol is not None:
+                # A label can be reused across accounts or during an ATM roll.
+                risk = getattr(strategy, "risk_manager", None)
+                if (not tenant_id or not broker_account_id
+                        or str(getattr(risk, "tenant_id", "")) != str(tenant_id)
+                        or str(getattr(risk, "broker_account_id", "")) != str(broker_account_id)):
+                    continue
+                held = getattr(strategy, "_managed_positions", {}).get(label)
+                if getattr(held, "broker_symbol", None) != symbol:
+                    continue
             fn = getattr(strategy, "on_position_flat_by_sync", None)
             if not callable(fn):
                 continue

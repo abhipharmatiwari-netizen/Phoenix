@@ -405,6 +405,10 @@ def auto_recover_broker_flat_zero_qty_records(
         state_text = _position_state_text(record)
         if state_text not in _AUTO_RECOVERY_STATES:
             continue
+        has_pending = getattr(lifecycle, "has_pending_position", None)
+        if callable(has_pending) and has_pending(scope_key):
+            skipped.append({"scope_key": scope_key, "reason": "pending_lifecycle_fill"})
+            continue
 
         positions_fresh, positions_fresh_reason, positions_checked_at = (
             _positions_snapshot_fresh(state_store, record_account_id)
@@ -511,6 +515,10 @@ def auto_recover_broker_flat_zero_qty_records(
                     resource_id=scope_key,
                     after={"error": persist_error},
                 )
+
+        notify_flat = getattr(lifecycle, "notify_confirmed_flat", None)
+        if persist_error is None and callable(notify_flat):
+            notify_flat(prior)
 
         degraded_scope_recovered: bool | None = None
         degraded_scope_recovery_error: str | None = None

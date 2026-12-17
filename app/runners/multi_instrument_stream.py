@@ -362,8 +362,7 @@ def refresh_daily_levels_cache() -> bool:
         logger.warning("Daily levels cache not initialized; stream not started yet")
         return False
     try:
-        cache.refresh_for_instruments(instruments)
-        return True
+        return cache.refresh_for_instruments(instruments)
     except Exception as exc:
         logger.warning("Daily levels manual refresh failed: %s", exc)
         return False

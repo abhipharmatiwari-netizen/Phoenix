@@ -1005,8 +1005,13 @@ def test_retry_delay_override_respects_env_var(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("dsn", "expected_timeout"), [
+    ("host=127.0.0.1 dbname=test", 3),
+    ("host=host.docker.internal dbname=test", 2),
+    ("invalid-dsn", 2),
+])
 def test_bridge_disables_inner_postgres_retry_and_uses_tight_connect_timeout(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, dsn, expected_timeout,
 ):
     """PR #258 round-1 P1 (Codex): when the bridge persists, it MUST call
     ``connect_with_retry`` with ``max_attempts=1`` and pass a tight
@@ -1019,6 +1024,15 @@ def test_bridge_disables_inner_postgres_retry_and_uses_tight_connect_timeout(
     # Pin the per-attempt connect timeout to a known value so the assertion
     # is robust to default tuning.
     monkeypatch.setenv("RISK_BRIDGE_POSTGRES_CONNECT_TIMEOUT_SECONDS", "3")
+    # A Docker or unparseable DSN reserves time for two connection candidates.
+    monkeypatch.setenv("RISK_BRIDGE_TOTAL_DEADLINE_SECONDS", "5")
+    monkeypatch.delenv("POSTGRES_FORCE_IPV4", raising=False)
+    if dsn == "invalid-dsn":
+        # The repo's lightweight psycopg stub ignores malformed input. Model
+        # the actual driver's parse failure in both test environments.
+        def reject_dsn(value):
+            raise ValueError("invalid connection string")
+        monkeypatch.setattr("psycopg.conninfo.conninfo_to_dict", reject_dsn)
 
     rm = _build_risk_manager(tmp_path)
     now = _force_legacy_trip_state(rm)
@@ -1039,7 +1053,7 @@ def test_bridge_disables_inner_postgres_retry_and_uses_tight_connect_timeout(
 
     with patch("app.hub.runtime.get_hub_runtime", return_value=runtime), \
          patch("app.data.postgres.connect_with_retry", side_effect=_capture_connect), \
-         patch("app.data.postgres.get_control_plane_dsn", return_value="x"):
+         patch("app.data.postgres.get_control_plane_dsn", return_value=dsn):
         rm._check_kill_switch(now)
 
     assert rm._durable_kill_switch_bridge_succeeded is True
@@ -1047,7 +1061,7 @@ def test_bridge_disables_inner_postgres_retry_and_uses_tight_connect_timeout(
         "bridge MUST pass max_attempts=1 to connect_with_retry to disable "
         "the inner Postgres retry loop (PR #258 round-1 P1, Codex)"
     )
-    assert captured_kwargs.get("connect_timeout_seconds") == 3, (
+    assert captured_kwargs.get("connect_timeout_seconds") == expected_timeout, (
         "bridge MUST pass a tight per-attempt connect_timeout_seconds so "
         "the total retry budget stays under 10s (PR #258 round-1 P1)"
     )

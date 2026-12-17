@@ -53,6 +53,9 @@ def test_daily_levels_fetch_uses_proxy_aware_angel_connection(monkeypatch):
             ).encode("utf-8")
 
     class FakeConnection:
+        def close(self):
+            requests.append({"closed": True})
+
         def request(self, method, path, *, body=None, headers=None):
             requests.append(
                 {
@@ -98,8 +101,62 @@ def test_daily_levels_fetch_uses_proxy_aware_angel_connection(monkeypatch):
     assert requests[1]["path"] == "/rest/secure/angelbroking/historical/v1/getCandleData"
     assert json.loads(requests[1]["body"])["symboltoken"] == "26000"
     assert requests[1]["headers"]["Authorization"] == "Bearer token"
-    assert acquire_calls == ["historical"]
+    assert requests[-1] == {"closed": True}
+    assert acquire_calls == ["dailyLevels", "historical"]
     assert levels.trading_date == date(2026, 6, 3)
     assert levels.pdh == 110.0
     assert levels.pdl == 90.0
     assert levels.pclose == 105.0
+
+
+def test_refresh_only_missing_index_and_retain_success(monkeypatch):
+    mod = importlib.import_module(MODULE_PATH)
+    cache = mod.DailyLevelsCache(None)
+    indices = [dict(label=label, token=token, exchange="NSE")
+               for token, label in enumerate(["NIFTY_IDX", "BANKNIFTY_IDX"], start=1)]
+    attempts = []
+    level = mod.DailyLevels(date(2026, 12, 16), 4, 1, 3, 2)
+
+    def fetch(**kwargs):
+        attempts.append(kwargs["token"])
+        return None if len(attempts) == 1 else level
+
+    monkeypatch.setattr(cache, "_fetch_last_daily_candle", fetch)
+    assert not cache.refresh_for_instruments(indices)
+    assert cache.get_for_label("BANKNIFTY_IDX") is level
+    assert cache.refresh_for_instruments(indices)
+    assert cache.refresh_for_instruments(indices)
+    assert attempts == ["1", "2", "1"]
+
+
+@pytest.mark.parametrize(("code", "text", "count"), [
+    (403, "Access denied because of exceeding access rate", 2),
+    (429, "rate limited", 2), (403, "Forbidden", 1),
+])
+def test_retry_only_throttle_and_ignore_incomplete_daily_candle(monkeypatch, code, text, count):
+    mod = importlib.import_module(MODULE_PATH)
+    response = json.dumps({"status": True, "data": [
+        ["2026-06-03T00:00:00+05:30", 1, 4, 1, 3],
+        ["2026-06-04T00:00:00+05:30", 5, 8, 2, 6],
+    ]})
+    replies = iter([(code, text), (200, response)])
+    calls = []
+
+    def connect():
+        status, body = next(replies)
+        return types.SimpleNamespace(
+            request=lambda *a, **k: None, close=lambda: None,
+            getresponse=lambda: types.SimpleNamespace(status=status, read=lambda: body.encode()),
+        )
+
+    monkeypatch.setattr(mod, "_make_angel_connection", connect)
+    monkeypatch.setattr(mod.rate_limiter, "acquire", calls.append)
+    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=lambda: {}))
+    result = cache._fetch_last_daily_candle(
+        exch_seg="NSE", token="1", from_date=date(2026, 6, 1), to_date=date(2026, 6, 4),
+    )
+    assert calls == ["dailyLevels", "historical"] * count
+    if count == 2:
+        assert result.trading_date == date(2026, 6, 3)
+    else:
+        assert result is None

@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from app.brokers.base import (
     OrderRequest, OrderResponse, OrderStatus, Position, ProductType, reported_order_fees,
@@ -81,7 +82,7 @@ def _positive_float(value: object) -> Optional[float]:
         fval = float(value)
     except (TypeError, ValueError):
         return None
-    if fval <= 0:
+    if not math.isfinite(fval) or fval <= 0:
         return None
     return fval
 
@@ -134,6 +135,7 @@ class SubmissionContext:
     observed_filled_qty: int = 0
     lifecycle_state: OrderLifecycleState = OrderLifecycleState.CREATED
     position_scope_key: Optional[str] = None
+    position_id: Optional[str] = None
 
 
 class OrderLifecycleService:
@@ -175,6 +177,9 @@ class OrderLifecycleService:
         self._last_seen_updated_at_by_account: Dict[BrokerAccountId, str] = {}
         self._last_order_states: Dict[str, OrderLifecycleState] = {}
         self._position_records: Dict[str, InternalPosition] = {}
+        self.on_position_closed: Optional[Callable[[SubmissionContext], None]] = None
+        self.on_order_activity: Optional[Callable[[BrokerAccountId], None]] = None
+        self._entry_labels: dict[str, tuple[str, str]] = {}
         self._position_persist_interval_ticks = self._resolve_position_persist_interval()
         self._position_persist_tick_counter = 0
 
@@ -429,6 +434,16 @@ class OrderLifecycleService:
         if self._is_processed(order_key):
             return
 
+        pending = self._contexts.get(order_key)
+        if pending is not None:
+            # A repeated acknowledgement may also carry the terminal fill.
+            self._process_response_fill(response, pending)
+            return
+        # A replay after restart must never prime a new position or alter the
+        # current generation. The atomic claim at terminal fill remains decisive.
+        if self._processed_store.is_processed(broker_account_id, broker_order_id):
+            self._mark_processed(order_key)
+            return
         ownership_strategy = ownership_strategy_id or strategy_id
         fallback_price = (
             _positive_float(response.average_price)
@@ -492,6 +507,8 @@ class OrderLifecycleService:
         self._cache_recent_entry_submission(order_key, ctx)
         self._invalidate_account_snapshot_cache(broker_account_id)
         self._process_response_fill(response, ctx, response_state=response_state)
+        if self.on_order_activity is not None:
+            self.on_order_activity(broker_account_id)
 
     def mark_recovery_pending(self) -> int:
         """Mark all tracked non-terminal order contexts AND internal position records
@@ -993,12 +1010,76 @@ class OrderLifecycleService:
         ctx.position_scope_key = scope
         return scope
 
+    def has_pending_position(self, scope_key: str) -> bool:
+        """A flat snapshot can arrive before the corresponding order fill."""
+        return any(
+            self._position_scope_key(ctx) == scope_key
+            for ctx in list(self._contexts.values())
+        )
+
+    def notify_confirmed_flat(self, prior: InternalPosition) -> None:
+        """A fast round trip can finish before the stream ever sees the open leg."""
+        from app.core.position_flat_registry import position_flat_registry
+
+        record = self._position_records.get(prior.ownership_key)
+        if (record is None or record.position_id != prior.position_id
+                or record.position_state != PositionState.FLAT or record.net_qty):
+            return
+        entry = self._entry_labels.pop(prior.position_id, None)
+        if entry:
+            label, symbol = entry
+            position_flat_registry.notify(
+                label=label, reason="broker_flat_auto_recovery", symbol=symbol,
+                tenant_id=prior.tenant_id, broker_account_id=prior.account_id,
+            )
+
+    def trailing_basis(
+        self, *, tenant_id: TenantId, broker_account_id: BrokerAccountId,
+        contract_key: ContractKey, quantity: int,
+    ) -> Optional[tuple[float, str]]:
+        """Return the current opening fills' basis, never a day-net broker average.
+
+        None means there is no local history for this contract. A zero basis
+        means a known contract is between generations or has conflicting evidence.
+        """
+        contract = repr(contract_key.as_storage_key())
+        matches = [
+            r for r in list(self._position_records.values())
+            if r.account_id == str(broker_account_id) and r.tenant_id == str(tenant_id)
+            and r.contract_key == contract
+        ]
+        if not matches:
+            return None
+        active = [r for r in matches if r.position_state not in {PositionState.NONE, PositionState.FLAT}]
+        if len(active) != 1:
+            return 0.0, ""
+        record = active[0]
+        if (
+            record.position_state not in {PositionState.OPEN, PositionState.ADOPTED, PositionState.PARTIALLY_EXITED}
+            or record.net_qty != quantity
+            or self.has_pending_position(record.ownership_key)
+        ):
+            return 0.0, ""
+        return record.avg_open_price, record.strategy_id
+
     def _ensure_position_record(self, ctx: SubmissionContext) -> Optional[InternalPosition]:
         scope_key = self._position_scope_key(ctx)
         if not scope_key:
             return None
         record = self._position_records.get(scope_key)
-        if record is not None:
+        if ctx.position_id is not None:
+            # Late evidence must never mutate a subsequent position generation.
+            if record is None or record.position_id != ctx.position_id:
+                logger.warning("position_fill_generation_mismatch")
+                return None
+            return record
+        if record is not None and not (
+            record.position_state == PositionState.FLAT
+            and record.net_qty == 0
+            and str(ctx.purpose or "").upper() == "ENTRY"
+            and ctx.broker_order_id != record.opened_by_order_id
+        ):
+            ctx.position_id = record.position_id
             return record
         contract_key = (
             repr(ctx.contract_key.as_storage_key())
@@ -1014,6 +1095,7 @@ class OrderLifecycleService:
             side=str(ctx.side or "").upper(),
             opened_by_order_id=str(ctx.broker_order_id or ctx.hub_order_id or ""),
         )
+        ctx.position_id = record.position_id
         self._position_records[scope_key] = record
         return record
 
@@ -1205,6 +1287,8 @@ class OrderLifecycleService:
         record = self._ensure_position_record(ctx)
         if record is None:
             return
+        if record.position_state == PositionState.FLAT:
+            return
         if self._is_exit_like(ctx):
             if record.position_state == PositionState.NONE:
                 self._transition_position_state(
@@ -1271,7 +1355,9 @@ class OrderLifecycleService:
                     ctx.broker_order_id,
                 )
         record = self._ensure_position_record(ctx)
-        if record is not None:
+        if record is not None and record.position_state != PositionState.FLAT:
+            if self._is_exit_like(ctx) and not record.net_qty:
+                return
             target = (
                 PositionState.PARTIALLY_EXITED
                 if self._is_exit_like(ctx)
@@ -1293,6 +1379,9 @@ class OrderLifecycleService:
     ) -> float | None:
         record = self._ensure_position_record(ctx)
         if record is None:
+            return None
+        if record.position_state == PositionState.FLAT:
+            logger.warning("late_fill_after_confirmed_flat: skipping position projection")
             return None
         signed_qty = float(filled_qty if ctx.side == "BUY" else -filled_qty)
         record.last_evidence_at = trade_time
@@ -1316,6 +1405,20 @@ class OrderLifecycleService:
             # manually and clear state via the admin endpoint, and record an
             # audit event with both legs' implied quantities for follow-up.
             prior_net_qty = float(record.net_qty)
+            if (
+                not math.isfinite(record.avg_open_price)
+                or record.avg_open_price <= 0
+                or not math.isfinite(prior_net_qty)
+                or prior_net_qty * signed_qty >= 0
+            ):
+                # Preserve the broker fill for audit, but never invent a new
+                # position or realize the entire exit premium against zero.
+                record.filled_qty_close += abs(float(filled_qty))
+                self._transition_position_state(
+                    record, PositionState.RECONCILING, reason="exit_without_matching_basis",
+                )
+                logger.warning("exit_without_matching_basis: reconciliation required")
+                return None
             new_net_qty = prior_net_qty + signed_qty
             if (
                 abs(prior_net_qty) > 0.0001
@@ -1425,6 +1528,8 @@ class OrderLifecycleService:
             )
             return float(fill_realized_pnl)
 
+        if ctx.position_label:
+            self._entry_labels[record.position_id] = (ctx.position_label, ctx.symbol)
         record.side = str(ctx.side or "").upper()
         record.filled_qty_open += abs(float(filled_qty))
         if record.avg_open_price <= 0:
@@ -1946,7 +2051,6 @@ class OrderLifecycleService:
             transition_source=transition_source,
         )
 
-        claimed = True
         try:
             claimed = self._processed_store.claim_processed(
                 tenant_id=ctx.tenant_id,
@@ -1963,10 +2067,11 @@ class OrderLifecycleService:
                 "OrderLifecycleService: durable marker check failed for broker_order_id=%s",
                 broker_order_id,
             )
-            claimed = True
+            # Leave the submission pending for reconciliation. The LIVE router
+            # blocks new entries on a lifecycle persistence failure.
+            raise
 
         self._mark_processed(order_key, processed_at=trade_time)
-        self._contexts.pop(order_key, None)
         self._invalidate_account_snapshot_cache(ctx.broker_account_id)
         self._mark_outbox_terminal(
             broker_account_id=ctx.broker_account_id,
@@ -1975,14 +2080,25 @@ class OrderLifecycleService:
             recovery_action=transition_source,
             updated_at=trade_time,
         )
+        if not claimed:
+            self._contexts.pop(order_key, None)
+            return
         fill_realized_pnl = self._apply_position_fill(
             ctx,
             filled_qty=filled_qty,
             price=price,
             trade_time=trade_time,
         )
-        if not claimed:
-            return
+        unmatched_exit = self._is_exit_like(ctx) and fill_realized_pnl is None
+        self._contexts.pop(order_key, None)
+        if self._is_exit_like(ctx) and not unmatched_exit:
+            closed = self._position_records.get(ctx.position_scope_key)
+            if closed is not None and closed.net_qty == 0:
+                if self.on_position_closed is not None:
+                    try:
+                        self.on_position_closed(ctx)
+                    except Exception:
+                        logger.exception("position_close_cleanup_failed")
 
         log_event(
             logger,
@@ -2011,7 +2127,8 @@ class OrderLifecycleService:
                     broker_account_id=ctx.broker_account_id,
                     contract_key=ctx.contract_key,
                     strategy_id=ownership_strategy,
-                    signed_qty=signed_qty,
+                    # Release pending locks without adding phantom ownership.
+                    signed_qty=0 if unmatched_exit else signed_qty,
                 )
                 if ownership_strategy != ctx.strategy_id:
                     self._position_ownership_store.release_pending(
@@ -2127,6 +2244,7 @@ class OrderLifecycleService:
                         trade_time=trade_time,
                         fees=fees,
                         product_type=ctx.product_type,
+                        reduce_only=self._is_exit_like(ctx),
                     )
                 )
             except Exception:
