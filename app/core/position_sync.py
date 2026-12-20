@@ -12,7 +12,6 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -737,15 +736,9 @@ def sync_positions_with_broker(
             "raw_ltp": pos.get("ltp"),
             "identity_keys": identity_keys,
         }
-        if ltp is not None and ltp > 0:
-            try:
-                dashboard_bus.record_tick(
-                    label,
-                    float(ltp),
-                    datetime.now(timezone.utc),
-                )
-            except Exception:
-                pass
+        # A position poll proves holdings, not the market time of its LTP.
+        # Keep the broker's value for reconciliation only. Publishing it with
+        # the local poll time would refresh stale marks or replace a newer tick.
     risk_labels = set(risk_positions.keys())
     broker_labels = set(active_broker_positions.keys())
 

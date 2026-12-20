@@ -109,6 +109,50 @@ def test_shadow_process_blocks_existing_angel_client(monkeypatch):
     assert stub.last_cancel_kwargs is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["ENTRY", "ADJUST", "EXIT", "CANCEL"])
+async def test_shadow_rechecks_broker_boundary_on_retry(action, monkeypatch):
+    from app.brokers.base import OrderPurpose
+    from app.brokers.execution import AngelExecutionAdapter
+    from app.core.order_client import AngelOrderClient
+
+    client = AngelBrokerClient(_dummy_account(), _dummy_secrets())
+    stub = _StubOrderClient()
+    client._order_client = stub
+    request = OrderRequest(
+        symbol="TEST", quantity=1, side=OrderSide.BUY, order_type=OrderType.MARKET,
+        product_type=ProductType.INTRADAY, time_in_force=TimeInForce.DAY,
+        purpose=OrderPurpose.EXIT if action == "CANCEL" else OrderPurpose(action),
+    )
+    attempts = []
+    method = "cancel_order" if action == "CANCEL" else "place_order"
+    original = getattr(client, method)
+
+    async def retry(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError("before transport")
+        return await original(*args, **kwargs)
+
+    async def switch_to_shadow(_):
+        monkeypatch.setenv("TRADE_MODE", "SHADOW")
+
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    monkeypatch.setattr(client, method, retry)
+    port = AngelExecutionAdapter(client, resilience_enabled=True, retry_max_attempts=2,
+                                 sleep_fn=switch_to_shadow)
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        if action == "CANCEL":
+            await port.cancel("test")
+        else:
+            await port.place(request)
+    assert len(attempts) == 2
+    assert stub.last_kwargs is None and stub.last_cancel_kwargs is None
+    # A new dedicated broker modification API must get its own guard test.
+    for boundary in (port, client, AngelOrderClient):
+        assert not any(callable(getattr(boundary, attr, None)) for attr in ("modify", "modify_order", "modifyOrder"))
+
+
 def test_place_order_uses_exchange_and_token_when_provided():
     client = AngelBrokerClient(_dummy_account(), _dummy_secrets())
     stub = _StubOrderClient()

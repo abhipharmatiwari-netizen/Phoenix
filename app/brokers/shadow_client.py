@@ -17,6 +17,7 @@ import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from uuid import uuid4
 
 from app.brokers.base import (
     Balance,
@@ -104,6 +105,10 @@ def _safe_int(value: object, *, minimum: int = 0) -> int:
     return max(minimum, parsed)
 
 
+class ShadowSnapshotError(ValueError):
+    """The persisted virtual book cannot be trusted for this account."""
+
+
 class ShadowBrokerClient(BrokerClient):
     """
     Broker adapter for SHADOW runtime mode.
@@ -170,6 +175,7 @@ class ShadowBrokerClient(BrokerClient):
             for ch in account_key
         )
         self._state_path = state_dir / f"{safe_key}.json"
+        self.snapshot_verified = True
         self._load_state()
 
     async def login(self) -> None:
@@ -205,6 +211,9 @@ class ShadowBrokerClient(BrokerClient):
             return [replace(row) for row in rows]
 
     async def place_order(self, request: OrderRequest) -> OrderResponse:
+        if not self.snapshot_verified:
+            return OrderResponse(broker_order_id="", status="REJECTED", message="unverified_shadow_snapshot",
+                                 execution_mode="SHADOW", virtual=True)
         with self._lock:
             self._orders_submitted += 1
         if self._latency_ms > 0:
@@ -369,6 +378,9 @@ class ShadowBrokerClient(BrokerClient):
         variety: str | None = None,
     ) -> OrderResponse:
         oid = str(broker_order_id or "").strip()
+        if not self.snapshot_verified:
+            return OrderResponse(broker_order_id=oid, status="REJECTED", message="unverified_shadow_snapshot",
+                                 execution_mode="SHADOW", virtual=True)
         with self._lock:
             row = self._orders.get(oid)
             reason = None
@@ -473,7 +485,10 @@ class ShadowBrokerClient(BrokerClient):
 
     def _next_order_id(self) -> str:
         self._order_sequence += 1
-        return f"SHADOW-{self._account.broker_account_id}-{self._order_sequence:08d}"
+        # A restored backup or a fresh state directory can reuse a sequence.
+        # Seeded replays retain their deterministic order identities.
+        suffix = "" if self._fill_seed else f"-{uuid4().hex}"
+        return f"SHADOW-{self._account.broker_account_id}-{self._order_sequence:08d}{suffix}"
 
     def _resolve_reference_ltp(
         self, symbol: str, token: Optional[str], now: datetime
@@ -589,23 +604,35 @@ class ShadowBrokerClient(BrokerClient):
 
     def _load_state(self) -> None:
         path = self._state_path
-        if not path.exists():
-            return
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning(
-                "ShadowBrokerClient failed to read state for broker_account_id=%s path=%s error=%s",
-                self._account.broker_account_id,
-                path,
-                exc,
-            )
+        except FileNotFoundError:
             return
+        except (OSError, ValueError) as exc:
+            raise ShadowSnapshotError("Unreadable SHADOW snapshot") from exc
 
         if (not isinstance(payload, dict)
                 or payload.get("broker_account_id") != str(self._account.broker_account_id)
                 or payload.get("tenant_id", str(self._account.tenant_id)) != str(self._account.tenant_id)):
-            raise ValueError("SHADOW snapshot account mismatch")
+            raise ShadowSnapshotError("SHADOW snapshot account mismatch or missing tenant")
+        # Keep old snapshots inspectable for reconciliation. Never schedule
+        # a remainder, admit a runner or update a book without provenance.
+        self.snapshot_verified = payload.get("version") == 2 and "tenant_id" in payload
+        # Never coerce missing tags, strings such as "false", or damaged
+        # position quantities into evidence of a flat or virtual account.
+        for name, key in (("orders", "order_id"), ("positions", "symbol")):
+            rows = payload.get(name)
+            if not isinstance(rows, list):
+                raise ShadowSnapshotError("Incomplete SHADOW snapshot")
+            seen = set()
+            for row in rows:
+                if (not isinstance(row, dict)
+                        or not isinstance(row.get(key), str) or not row[key].strip()
+                        or row[key].strip() in seen or type(row.get("quantity")) is not int):
+                    raise ShadowSnapshotError("Unverified SHADOW snapshot row")
+                seen.add(row[key].strip())
+                if row.get("execution_mode") != "SHADOW" or row.get("virtual") is not True:
+                    self.snapshot_verified = False
         with self._lock:
             self._order_sequence = _safe_int(payload.get("order_sequence"), minimum=0)
 
@@ -633,10 +660,10 @@ class ShadowBrokerClient(BrokerClient):
                         variety=str(row.get("variety") or "") or None,
                         fees=_safe_positive_float(row.get("fees")) or 0.0,
                         updated_at=str(row.get("updated_at") or "") or None,
-                        execution_mode=str(row.get("execution_mode") or "SHADOW"),
-                        virtual=row.get("virtual", True) is True,
+                        execution_mode=row.get("execution_mode"),
+                        virtual=row.get("virtual") is True,
                     )
-                    if row.get("virtual") is True and row.get("execution_mode") == "SHADOW":
+                    if self.snapshot_verified:
                         self._restore_remainder(self._orders[oid], row.get("remainder"))
 
             raw_positions = payload.get("positions") if isinstance(payload, dict) else []
@@ -658,8 +685,8 @@ class ShadowBrokerClient(BrokerClient):
                         avg_price=float(row.get("avg_price") or 0.0),
                         product_type=product_type,
                         entry_ts=str(row.get("entry_ts") or "") or None,
-                        execution_mode=str(row.get("execution_mode") or "SHADOW"),
-                        virtual=bool(row.get("virtual", True)),
+                        execution_mode=row.get("execution_mode"),
+                        virtual=row.get("virtual") is True,
                     )
 
             stats = payload.get("stats") if isinstance(payload, dict) else {}
@@ -715,8 +742,8 @@ class ShadowBrokerClient(BrokerClient):
                             "exchange": row.exchange,
                             "variety": row.variety,
                             "updated_at": row.updated_at,
-                            "execution_mode": row.execution_mode or "SHADOW",
-                            "virtual": bool(row.virtual if row.virtual is not None else True),
+                            "execution_mode": row.execution_mode,
+                            "virtual": row.virtual,
                         }
                         for row in sorted(
                             self._orders.values(),
@@ -734,8 +761,8 @@ class ShadowBrokerClient(BrokerClient):
                                 else str(pos.product_type)
                             ),
                             "entry_ts": pos.entry_ts,
-                            "execution_mode": pos.execution_mode or "SHADOW",
-                            "virtual": bool(pos.virtual if pos.virtual is not None else True),
+                            "execution_mode": pos.execution_mode,
+                            "virtual": pos.virtual,
                         }
                         for pos in self._positions.values()
                     ],

@@ -41,6 +41,14 @@ def _set_market(label: str, symbol: str, price: float) -> None:
     dashboard_bus.record_tick(label, price, datetime.now(timezone.utc))
 
 
+def test_new_unseeded_books_cannot_repeat_a_historical_order_id(monkeypatch, tmp_path):
+    monkeypatch.delenv("SHADOW_RNG_SEED", raising=False)
+    monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))
+    first, second = ShadowBrokerClient(_account()), ShadowBrokerClient(_account())
+    ids = {first._next_order_id(), second._next_order_id(), "SHADOW-shadow-A1-00000001"}
+    assert len(ids) == 3
+
+
 @pytest.mark.anyio
 async def test_shadow_client_fills_with_ltp_slippage_and_side_rules(monkeypatch, tmp_path):
     monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))

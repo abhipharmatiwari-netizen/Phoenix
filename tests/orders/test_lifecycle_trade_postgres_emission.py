@@ -44,7 +44,8 @@ def _mk_service() -> OrderLifecycleService:
     )
 
 
-def _mk_ctx(*, side: str, qty: int, broker_order_id: str = "260507001433140") -> SubmissionContext:
+def _mk_ctx(*, side: str, qty: int, broker_order_id: str = "260507001433140",
+            execution_mode: str | None = "LIVE") -> SubmissionContext:
     return SubmissionContext(
         tenant_id=TenantId("tenant-1"),
         broker_account_id=BrokerAccountId("A1"),
@@ -57,6 +58,7 @@ def _mk_ctx(*, side: str, qty: int, broker_order_id: str = "260507001433140") ->
         fallback_price=None,
         product_type="INTRADAY",
         purpose="ENTRY",
+        execution_mode=execution_mode,
     )
 
 
@@ -73,7 +75,9 @@ def _drive_emit(svc: OrderLifecycleService, ctx: SubmissionContext, *, qty: int,
     )
 
 
-def test_emit_trade_calls_postgres_insert_with_expected_shape():
+@pytest.mark.parametrize("origin, expected", [("LIVE", "LIVE"), ("SHADOW", "SHADOW"), (None, "PAPER")])
+def test_emit_trade_calls_postgres_insert_with_expected_shape(monkeypatch, origin, expected):
+    monkeypatch.delenv("TRADE_MODE", raising=False)
     captured: List[Dict[str, Any]] = []
 
     def _fake_insert(record: Dict[str, Any], *, dsn=None) -> bool:
@@ -81,9 +85,12 @@ def test_emit_trade_calls_postgres_insert_with_expected_shape():
         return True
 
     svc = _mk_service()
-    ctx = _mk_ctx(side="SELL", qty=1250)
-    with patch("app.data.trade_store_postgres.insert_trade_postgres", _fake_insert):
+    ctx = _mk_ctx(side="SELL", qty=1250, execution_mode=origin)
+    with patch("app.data.trade_store_postgres.insert_trade_postgres", _fake_insert), \
+            patch("app.orders.order_lifecycle.insert_trade_record") as legacy:
         _drive_emit(svc, ctx, qty=1250, price=9.75)
+    if expected == "SHADOW":
+        legacy.assert_not_called()
 
     assert len(captured) == 1, f"expected one Postgres insert, got {len(captured)}"
     rec = captured[0]
@@ -95,8 +102,8 @@ def test_emit_trade_calls_postgres_insert_with_expected_shape():
     assert int(rec["qty"]) == 1250
     assert float(rec["price"]) == pytest.approx(9.75)
     assert rec["trade_id"] == "260507001433140"
-    assert rec["execution_mode"] == "LIVE"
-    assert rec["virtual"] is False
+    assert rec["execution_mode"] == expected
+    assert rec["virtual"] is (expected == "SHADOW")
 
 
 def test_emit_trade_handles_postgres_failure_without_raising():

@@ -202,6 +202,36 @@ def test_sync_positions_logs_when_ownership_converts_to_unknown(caplog):
     asyncio.run(runner.stop())
 
 
+def test_position_freshness_uses_poll_receipt_before_valuation(monkeypatch):
+    from datetime import timedelta
+
+    account = _dummy_account()
+    store = StateStore()
+    receipt = datetime(2026, 12, 16, 5, tzinfo=timezone.utc)
+    now = [receipt - timedelta(seconds=2)]
+
+    class DelayedBroker(_FlatBrokerClient):
+        async def get_positions(self):
+            now[0] = receipt
+            return await super().get_positions()
+
+    runner = AccountRunner(
+        tenant_id=account.tenant_id, broker_account=account, broker_client=DelayedBroker(),
+        runtime_mode="LIVE", state_store=store, pnl_engine=SimpleNamespace(), poll_interval_seconds=1,
+    )
+    monkeypatch.setattr("app.hub.account_runner.datetime", SimpleNamespace(now=lambda tz: now[0]))
+    monkeypatch.setattr(runner, "_log_flat_pnl_recovery_if_needed", lambda *a: None)
+
+    def slow_valuation(_):
+        now[0] += timedelta(seconds=8)
+
+    monkeypatch.setattr(runner, "_sync_pnl_from_positions", slow_valuation)
+    asyncio.run(runner._sync_positions(force=True))
+    assert now[0] > receipt
+    status = store.get_positions_status(account.broker_account_id)
+    assert status["last_ok_ts"] == receipt.isoformat()
+
+
 def test_sync_positions_refreshes_pnl_from_broker_positions(monkeypatch):
     state_store = StateStore()
     account = _dummy_account()

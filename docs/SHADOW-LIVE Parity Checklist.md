@@ -6,13 +6,13 @@ A checked box records a verified result within the stated scope. Leave partial w
 
 ## Progress on 20 December 2026
 
-**36 of 58 boxes checked.** The 22 open boxes include nine phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**43 of 58 boxes checked.** The 15 open boxes include six phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
-| 0 · Baseline | 3/6 | Sanitized session and reproducible clock |
-| 1 · Execution mode | 6/8 | Restart during a mode switch, historical evidence and combined protection recovery |
-| 2 · Valuation | 8/10 | Feed delay, broker timestamps and all-consumer comparison |
+| 0 · Baseline | 6/6 | Replayed retained records from 15–18 December. Exact exchange ticks were unavailable. |
+| 1 · Execution mode | 8/8 | Verified with isolated process restarts, broker doubles and a SHADOW recovery |
+| 2 · Valuation | 10/10 | Verified with decoded packets and controlled delays. Market-hour observation remains in Phase 8. |
 | 3 · Risk | 7/8 | Integrated boundaries, effective deployment settings and durable storage failures |
 | 4 · Lifecycle | 5/7 | External fills, end-of-day exits and recovery across restarts |
 | 5 · Execution model | 1/4 | Margin utilization, price eligibility, depth and timing |
@@ -25,9 +25,12 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Record the observed SHADOW heartbeat discrepancy and the limitations of comparing different market sessions.
 - [x] Reproduce the mapped quote reporting error using isolated account state and a controlled short position.
 - [x] Reproduce missing order limits, incompatible destinations and cross-mode recovery using broker doubles.
-- [ ] Capture a sanitized session with effective settings, timestamps, signals, quotes, fills and order decisions. Identify what risk actually saw during the reported sessions or document gaps in retained evidence.
-- [ ] Freeze clocks and identifiers in the baseline, isolate all storage and prohibit external writes in the full replay.
-- [ ] **Phase gate** — Reproduce each known discrepancy from preserved inputs without production credentials or mutable production state.
+- [x] Capture a sanitized session with effective settings, timestamps, signals, quotes, fills and order decisions. Identify what risk actually saw during the reported sessions or document gaps in retained evidence.
+  - The [historical baseline](<SHADOW-LIVE Parity Roadmap.md#historical-baseline-on-20-december-2026>) documents the surviving settings, simulated fills, confirmed LIVE fills and data gaps. Four retained entry checks on 15–16 December logged zero unrealized P&L. Intermediate risk evaluations are unavailable.
+- [x] Freeze clocks and identifiers in the baseline, isolate all storage and prohibit external writes in the full replay.
+  - [Replay tests](../tests/scripts/test_parity_session.py) cover deterministic reconstruction, sanitized inputs and isolation. The historical replay uses recorded times and aliases.
+- [x] **Phase gate** — Reproduce each known discrepancy from preserved inputs without production credentials or mutable production state.
+  - Historical evidence reproduces the zero heartbeats. Controlled fixtures cover mapped valuation, order limits and mode conflicts. Regenerating every historical signal and proving identical profitability remain outside this baseline.
 
 ## Phase 1 · Execution mode and isolation
 
@@ -37,9 +40,10 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Defer conflicting saved submissions and order snapshots in both directions. Prevent duplicate requests from reusing the other mode’s durable response.
 - [x] Verify the actual adapter against process, subscription and runner at startup and refresh. Check that LIVE rejects simulated adapters and fails startup on missing required durable storage, including processed-fill markers. Storage failure tests used doubles.
 - [x] Block routed new entries and adjustments for a SHADOW subscription inside a LIVE process. Require explicitly virtual evidence for a reducing exit and hold pending mixed-mode replays.
-- [ ] Exercise both transitions in [#404](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/404) with untagged positions, real exposure, a late fill and unavailable storage. Reconcile orders, positions, ownership, strategy memory, peaks and idempotency before resuming entries.
-  - [Checkpoint tests](../tests/integration/test_mode_checkpoint_postgres.py) interrupted local writer processes before and after commit in both directions. Recreated services recovered separate P&L and profit peaks. The [Hub tests](../tests/integration/test_execution_mode_transition.py) cleared two confirmed virtual positions individually, rejected unknown or conflicting evidence, and kept entries blocked until both were resolved. The Docker restarts stayed in SHADOW. Keep this open for historical rows, outstanding reservations and a backend restart during each mode transition.
-- [ ] **Phase gate** — Preserve real-position protection and prove zero SHADOW broker mutations across placement, modification, cancellation, automated exits, safety actions and retries.
+- [x] Exercise both transitions in [#404](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/404) with untagged positions, real exposure, a late fill and unavailable storage. Reconcile orders, positions, ownership, strategy memory, peaks and idempotency before resuming entries.
+  - [Checkpoint tests](../tests/integration/test_mode_checkpoint_postgres.py) interrupted database writers and restarted the Hub and order services across six independent processes. [Transition tests](../tests/integration/test_execution_mode_transition.py) verify both directions, legacy holds, late reservations, protected exits and re-entry after reconciliation. The actual Docker recovery stayed in SHADOW.
+- [x] **Phase gate** — Preserve real-position protection and prove zero SHADOW broker mutations across placement, modification, cancellation, automated exits, safety actions and retries.
+  - [Transport tests](../tests/brokers/test_angel_client.py) intercept entry, adjustment, exit and cancellation attempts, including retries. No separate real modify method exists. [Direct order tests](../tests/core/test_order_client.py) fail on any attempt to open a real connection in SHADOW. The tests use broker doubles and do not authorize LIVE deployment.
 
 ## Phase 2 · Quotes and valuation
 
@@ -51,8 +55,10 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Prevent missing or invalid marks from manufacturing floating profit, loss, peaks or drawdown. Preserve realized-loss checks and recover on fresh marks.
 - [x] Verify the direct entry block, shared risk gate, protective exit permission and restart with an unavailable valuation in both modes.
 - [x] Reject stale or future prices in periodic trailing checks and at the stream handoff. Reject explicitly conflicting symbols and tokens in the trailing engine.
-- [ ] Measure upstream feed delay separately from local queue time. Verify a delayed stream message end to end and confirm timestamp semantics for broker position snapshots.
-- [ ] **Phase gate** — Reconcile direct and mapped prices, freshness, rollover, P&L, drawdown and unavailable states across dashboard, account, simulation, risk and exit consumers.
+- [x] Measure upstream feed delay separately from local queue time. Verify a delayed stream message end to end and confirm timestamp semantics for broker position snapshots.
+  - [Position synchronization](../tests/test_position_sync_logging.py) leaves market timestamps unchanged. [Account polling](../tests/runners/test_account_runner_positions_no_wipe.py) records receipt time separately.
+- [x] **Phase gate** — Reconcile direct and mapped prices, freshness, rollover, P&L, drawdown and unavailable states across dashboard, account, simulation, risk and exit consumers.
+  - [Consumer tests](../tests/integration/test_shadow_live_parity.py) use a decoded packet and the real dispatcher with simulated clocks. The option age limit applies to total elapsed time.
 
 ## Phase 3 · Risk and protections
 
@@ -91,7 +97,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Replay identical market events through production EMA20, router, lifecycle and risk with isolated persistence and only broker effects stubbed.
   - The [paired replay](../tests/integration/test_ema20_mode_replay.py) starts at a supplied bar and indicator values. It exercises strategy dispatch, the bridge, account checks, routing, entry ownership, duplicate-bar suppression, virtual or prescribed fills and a tick-triggered take-profit exit. The test uses synthetic account data, a ready test runtime and isolated stores. Indicator construction and a full market session remain open.
 - [x] Normalize clocks and generated IDs. Report the first divergence in signal, contract, quantity, reason, order sequence, fills, ownership, P&L to the paise, peaks, exit or safety state.
-  - The [comparator](../tests/integration/parity_trace.py) checks typed synthetic events from the order, EMA20 and [risk replays](../tests/integration/test_shadow_live_parity.py). It preserves elapsed time and repeated order identity. The historical session importer and CI gate remain open.
+  - The [comparator](../tests/integration/parity_trace.py) checks typed synthetic events from the order, EMA20 and [risk replays](../tests/integration/test_shadow_live_parity.py). It preserves elapsed time and repeated order identity. Comparing a fully regenerated historical session in CI remains open.
 - [x] Deliberately vary fill prices and attribute the resulting differences.
   - With zero fees the same 30-unit short earned ₹300 at matched prices. A ₹0.25 higher exit reduced P&L by ₹7.50. A ₹0.05 adverse tick on each side reduced it by ₹3. The order sequence, contract and quantity matched.
 - [ ] **Phase gate** — Run in CI, reject unexplained differences and assert zero external order calls.
@@ -119,6 +125,9 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 | Date | Scope | Evidence |
 | --- | --- | --- |
+| 20 Dec 2026 | Phase 0 historical replay | Two identical captures of 6,882 events. The [replay](../scripts/replay/replay_parity_session.py) matched 17 fills and reproduced 519 zero heartbeats. Recent bar closes gave nonzero estimates for 61. The remaining 458 lacked sufficient evidence. |
+| 20 Dec 2026 | Phase 2 valuation | Both modes rejected a packet delayed 119 seconds upstream and 2 seconds in the queue against a 120-second limit. A packet delayed 300 ms upstream and 200 ms locally passed valuation and the simulated fill check. |
+| 20 Dec 2026 | Phase 1 completion | 517 selected regression checks and 11 isolated PostgreSQL tests passed. The [recovery procedure](<SHADOW-LIVE Parity Roadmap.md#phase-1-recovery-and-verification-on-20-december>) preserved the 11 virtual orders and verified the SHADOW checkpoint, safety status and readiness. Full release validation remains in Phase 8. |
 | 18 Dec 2026 | Initial local changes | 767 tests passed across 54 selected files. [Valuation replay](../tests/integration/test_shadow_live_parity.py), [virtual orders](../tests/integration/test_shadow_order_flow.py), [fill model](../tests/brokers/test_shadow_client.py), [routing](../tests/orders/test_router_policy_boundary.py), [restart](../tests/orders/test_router_recovery.py) and [re-entry](../tests/orders/test_same_contract_reentry.py). |
 | 18 Dec 2026 | Follow-up local checks | 936 tests passed across 70 selected files, including the original set. [Contract rollover, missing marks and boundaries](../tests/integration/test_shadow_live_parity.py), [missing P&L policy](../tests/test_risk_engine_missing_pnl_fail_closed.py), [trailing engine](../tests/hub/test_position_trailing_lock_engine.py), [stream handoff](../tests/runners/test_multi_instrument_stream.py) and [profit lock](../tests/hub/test_live_profit_protection.py). No broker or market-session validation. |
 | 18 Dec 2026 | Combined protection and restart | 1,028 tests passed across 77 selected files. Each of ten [exit schedules](../tests/integration/test_shadow_live_parity.py) submitted a single 30-unit cover while pending. The run covered [restart and storage failures](../tests/integration/test_shadow_protection_restart.py), [EMA20 guards](../tests/strategies/test_ema20_pending_exit_guard.py), [sweep outcomes](../tests/hub/test_exit_engines_integration.py) and [mixed-mode routing](../tests/orders/test_router_recovery.py). |

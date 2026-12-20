@@ -288,8 +288,14 @@ class DashboardBus:
             self._open_positions = dict(positions or {})
 
     # Record the latest tick price and timestamp for a label.
-    def record_tick(self, label: str, price: float, ts: datetime) -> None:
+    def record_tick(
+        self, label: str, price: float, ts: datetime, *, reject_older: bool = False,
+    ) -> bool:
         with self._lock:
+            if reject_older:
+                previous = self._last_ticks.get(label, {}).get("ts")
+                if isinstance(previous, datetime) and previous.tzinfo and previous > ts:
+                    return False
             tick = self._last_ticks.setdefault(
                 label,
                 {"open": price, "price": price, "ts": ts},
@@ -297,6 +303,7 @@ class DashboardBus:
             tick["price"] = price
             tick.setdefault("open", price)
             tick["ts"] = ts
+            return True
 
     # Record a closed bar and indicator values for a timeframe.
     def record_bar(

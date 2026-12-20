@@ -326,3 +326,8 @@ async def test_unverified_snapshot_cannot_schedule_a_fill(monkeypatch, tmp_path,
     restored = ShadowBrokerClient(ACCOUNT, clock=clock)
     assert (await restored.get_orders())[0].status == "PARTIALLY_FILLED"
     assert (await restored.get_positions()).positions[0].quantity == -30
+    if invalid in {"legacy", "untagged"}:
+        before = path.read_bytes()
+        assert (await restored.place_order(ENTRY)).message == "unverified_shadow_snapshot"
+        assert (await restored.cancel_order(row["order_id"])).status == "REJECTED"
+        assert path.read_bytes() == before

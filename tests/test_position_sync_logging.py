@@ -357,6 +357,28 @@ def test_sync_uses_directional_average_price_when_avgprice_missing():
     assert risk_manager.open_positions["NG_FUT"]["entry_price"] == 313.4
 
 
+def test_poll_does_not_stamp_untimed_broker_ltp_as_a_new_market_tick(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.core.dashboard_bus import DashboardBus
+
+    bus = DashboardBus()
+    monkeypatch.setattr("app.core.position_sync.dashboard_bus", bus)
+    meta = {"NG_FUT": {"token": "65432", "symbol": "NATURALGAS26MAR26FUT",
+                       "lot_size": 1250, "exchange": "MCX"}}
+    bus.set_instrument_meta(meta)
+    now = datetime.now(timezone.utc)
+    bus.record_tick("NG_FUT", 310, now - timedelta(hours=1))
+    client = _OrderClient({"data": [{"symboltoken": "65432", "tradingsymbol": "NATURALGAS26MAR26FUT",
+                                      "netqty": "-1250", "avgprice": "311", "ltp": "309", "exchange": "MCX"}]})
+    risk = _RiskManager()
+    for _ in range(2):
+        sync_positions_with_broker(order_client=client, risk_manager=risk, instrument_meta=meta)
+    assert bus.get_fresh_contract_price(symbol="NATURALGAS26MAR26FUT", as_of=now) == (None, "stale_quote")
+    bus.record_tick("NG_FUT", 312, now)
+    sync_positions_with_broker(order_client=client, risk_manager=risk, instrument_meta=meta)
+    assert bus.get_fresh_contract_price(symbol="NATURALGAS26MAR26FUT", as_of=now) == (312, "NG_FUT")
+
+
 def test_new_broker_synced_position_falls_back_to_ltp_when_avg_missing():
     order_client = _OrderClient(
         {
@@ -848,7 +870,9 @@ def test_recent_strategy_context_uses_explicit_broker_account_id():
     }
 
 
-def test_unmapped_broker_position_is_adopted_and_marked_to_market(monkeypatch):
+def test_unmapped_position_is_adopted_but_needs_a_timed_quote(monkeypatch):
+    from datetime import datetime, timezone
+
     order_client = _OrderClient(
         {
             "data": [
@@ -888,5 +912,9 @@ def test_unmapped_broker_position_is_adopted_and_marked_to_market(monkeypatch):
     assert risk_manager.open_positions["NATURALGAS24MAR26305CE"]["symboltoken"] == "505130"
     assert risk_manager.open_positions["NATURALGAS24MAR26305CE"]["tradingsymbol"] == "NATURALGAS24MAR26305CE"
     assert instrument_meta["NATURALGAS24MAR26305CE"]["lot_size"] == 1250.0
-    assert bus.get_last_price_for_instrument(symbol="NATURALGAS24MAR26305CE") == 25.9
-    assert bus.get_last_price_for_instrument(token="505130") == 25.9
+    assert bus.get_last_price_for_instrument(symbol="NATURALGAS24MAR26305CE") is None
+    assert bus.get_last_price_for_instrument(token="505130") is None
+    tick_time = datetime.now(timezone.utc)
+    bus.record_tick("NATURALGAS24MAR26305CE", 26.1, tick_time)
+    assert bus.get_last_price_for_instrument(symbol="NATURALGAS24MAR26305CE") == 26.1
+    assert bus.get_last_price_for_instrument(token="505130") == 26.1

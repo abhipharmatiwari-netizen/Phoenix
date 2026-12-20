@@ -35,7 +35,7 @@ Share the logic. Keep account, mode, contract, order, position, P&L, protective 
 
 ## First implementation and checks
 
-These are local changes for parts of phases 0–4. They have not been deployed.
+These changes were first verified locally. See the dated recovery and replay evidence below for the scope of subsequent SHADOW checks.
 
 - **Execution isolation.** A SHADOW process skips incompatible account runners. The broker factory and real order clients also check execution mode. A request tagged SHADOW cannot be submitted through the Angel client even if the current process is LIVE.
 - **Prices.** The account P&L sync, SHADOW heartbeat and simulated fills use the same [contract quote lookup](../app/core/dashboard_bus.py) and [age limits](../app/core/quote_freshness.py). A stricter virtual execution limit can still apply. Missing marks make current account P&L unavailable. A requested limit or trigger price cannot replace a missing market price.
@@ -59,7 +59,7 @@ The [legacy loss calculation](../app/core/risk_manager.py) now values the origin
 
 An incomplete valuation publishes unavailable floating P&L, total P&L and total drawdown. The last verified peak is retained. Realized loss and realized drawdown checks continue. With floating protection enabled, an explicit missing mark on an open position blocks new entries even if a cached total exists or the general missing-P&L setting allows entries. Protective exits remain eligible under the existing safety checks. Restored positions require fresh valuation before entries resume. The tests use ₹2,500 drawdown and ₹5,000 daily loss only as fixtures.
 
-The [periodic trailing engine](../app/hub/exit_engines.py) and [stream handoff](../app/runners/multi_instrument_stream.py) check freshness. Quote age includes Phoenix queue time from local receipt. It cannot establish how old a quote was before Phoenix received it. Test the full stream path and compare upstream timestamps separately.
+The [periodic trailing engine](../app/hub/exit_engines.py) and [stream handoff](../app/runners/multi_instrument_stream.py) check freshness. The 20 December update measures exchange-to-receipt delay and local queue time separately. See the timestamp rules below.
 
 The follow-up local run passed 936 tests across 70 selected files. Run the focused subset below from the repository root in PowerShell.
 
@@ -93,6 +93,50 @@ Run these focused checks from the repository root in PowerShell.
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/integration/test_shadow_protection_restart.py tests/hub/test_live_profit_protection.py tests/integration/test_shadow_live_parity.py tests/hub/test_exit_engines_integration.py
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/orders/test_router_recovery.py tests/strategies/test_ema20_strategy.py tests/strategies/test_ema20_pending_exit_guard.py
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/hub/test_position_trailing_lock_engine.py tests/brokers/test_shadow_client.py
+```
+
+## Historical baseline on 20 December 2026
+
+The [capture tool](../scripts/replay/capture_parity_session.py) reads the dated Windows Docker logs. It uses the timestamps inside the records because a later folder can contain exits from a previous session. It selects strategy sizing and cooldown overrides, process modes, signal counts, risk observations, rejection categories, reported quotes at simulated fills, completed 30-second bars and order evidence. A LIVE process and a SHADOW order are distinct observations. Broker acknowledgements with zero fills require a matching terminal report. Ambiguous identities stop capture.
+
+Keep both exports and financial results in the ignored local artifacts folder. Run from the repository root in PowerShell. Use an unused filename for each new export.
+
+```powershell
+New-Item -ItemType Directory -Force .artifacts | Out-Null
+$session = '.artifacts\parity-session-local.json'
+.\.venv\Scripts\python.exe -I -B scripts\replay\capture_parity_session.py 'C:\ProgramData\phoenix\logs' 2026-12-15 2026-12-18 $session
+.\.venv\Scripts\python.exe -I -B scripts\replay\replay_parity_session.py $session
+```
+
+The [offline replay](../scripts/replay/replay_parity_session.py) runs twice in fresh processes with a minimal environment, an in-memory dashboard and a guard against network calls, child processes and file writes. It uses recorded event times, stable aliases and integer paise. The report compares direct and mapped prices, recreates the old entry-price fallback, and separates modes and intraday books. It rejects partial fills and unresolved acknowledgements in this baseline. A historical rejection is a recorded decision. Full strategy regeneration and CI comparison are separate Phase 6 checks.
+
+| Session (IST) | Retained observations |
+| --- | --- |
+| 15 December | Two simulated fills. All 259 open-position heartbeats showed zero. Five had complete recent bar coverage. |
+| 16 December | Six simulated fills. All 260 open-position heartbeats showed zero. Fifty-six had complete recent bar coverage. |
+| 17 December | One unmatched simulated opening and four LIVE terminal fills. The virtual position remained separate from LIVE. |
+| 18 December | Four LIVE terminal fills, 42 risk rejections, one capital rejection and 52 lot-cap rejections. Reconciliation includes two additional external trade records outside the router. |
+
+Two independent exports yielded the same 6,882 events. The old lookup reproduced all 519 zero readings. For 61 readings a same-day 30-second label close within the 120-second test limit gave a different valuation. The remaining 458 had insufficient coverage. Bar closes are proxies, and names alone cannot prove the full historical token mapping. The four retained entry risk checks on 15–16 December logged zero unrealized P&L. The logs do not preserve every tick, strategy input, runtime override, intermediate risk decision or upstream timestamp. These results cannot establish how often a historical exit should have fired.
+
+## Quote timing and position snapshots
+
+The [SmartAPI WebSocket 2.0 specification](https://smartapi.angelbroking.com/docs/WebSocket2) identifies the exchange feed timestamp in milliseconds. Phoenix uses this field for mark age. A separate last-trade timestamp can describe an older trade. A local clock offset affects the upstream estimate.
+
+| Measurement | Meaning |
+| --- | --- |
+| `stream_tick_upstream_lag_ms` | Local UTC callback time minus exchange feed time. Includes upstream processing and clock differences. |
+| `stream_tick_processing_lag_ms` | Monotonic time between enqueue and dispatch, including local backlog. |
+| `stream_quote_rejected_total` | Rejections by reason, including missing or invalid feed time, future, stale, invalid price and out-of-order quotes. |
+| Position `last_ok_ts` | Local UTC receipt of a successful position response, before valuation work. It establishes snapshot freshness only. |
+
+An untimed broker position LTP stays available for reconciliation. It cannot refresh or replace a dashboard quote. With a controlled SDK packet, 119 seconds upstream plus two seconds in the queue exceeded the 120-second option threshold. Both modes refused the stale mark. A 300 ms upstream delay plus 200 ms in the queue produced matching account, risk and trailing valuations and a valid virtual fill. This is an injected delay test. Market-hour latency distributions still require observation.
+
+Run the replay and valuation checks locally with network-independent fixtures.
+
+```powershell
+$env:PYTHON_DOTENV_DISABLED = '1'
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/scripts/test_parity_session.py tests/integration/test_shadow_live_parity.py tests/runners/test_multi_instrument_stream.py tests/test_position_sync_logging.py tests/test_position_sync_stale_close_guard.py tests/runners/test_account_runner_positions_no_wipe.py
 ```
 
 ## Account mode changes and issue #404
@@ -130,7 +174,24 @@ The [checkpoint store](../app/hub/mode_checkpoint.py) uses the PostgreSQL contro
 
 On restore, the [order outbox](../app/orders/order_outbox.py) must corroborate a virtual entry with a single matching terminal SHADOW fill. Missing, contradictory or ambiguous evidence cannot authorize a virtual clear. During a handoff the audited clear now runs in an explicit transaction. It verifies the position generation and flat evidence again before commit. A late order detected during that check rolls back the update. A fresh broker poll that invalidates the evidence during a checkpoint write also blocks that change.
 
-The [isolated PostgreSQL test](../tests/integration/test_mode_checkpoint_postgres.py) creates a password-protected temporary loopback cluster, applies selected migrations including 027 twice, and recreates Hub and order services in one Python process. It retains broker doubles. It covers both directions, a mismatch at restart, refusal to reuse stale virtual holdings, competing updates and transaction rollback. It does not restart Docker or exercise an external broker.
+The [isolated PostgreSQL test](../tests/integration/test_mode_checkpoint_postgres.py) creates temporary password-protected loopback databases. It interrupts checkpoint writers before and after commit, then exercises both transition directions across six fresh Python processes running the Hub, lifecycle and durable stores with broker doubles. It checks the missing-source hold, restoration of the previous runner, newly polled destination evidence and final admission. The deployed Docker checks stay in SHADOW.
+
+### Phase 1 recovery and verification on 20 December
+
+An old book may contain a valid virtual fill yet lack proof of its tenant. A missing tenant, ambiguous execution tag or unreadable book now produces an `unverified_shadow_snapshot` hold. The simulator permits inspection of well-formed legacy rows but cannot schedule fills, place orders or cancel orders from that book. A new SHADOW runner cannot use an empty simulated position list to erase source ownership while verification is pending.
+
+1. Preserve the original book and matched database evidence. Check tenant, account, instrument, side, product, quantity, order identity, timestamps, execution tags and price together. Historical virtual order IDs can repeat. The outbox now scopes terminal updates to the tenant, account, strategy, Hub order and broker order. New unseeded virtual orders also carry a unique suffix.
+2. Review active submissions, outstanding reservations, fills, lifecycle records, ownership, real or external trades, strategy memory, P&L and protection peaks. An unfamiliar outbox status blocks handoff. Before committing a transition, the Hub checks the account and latest snapshots again with dispatch reserved.
+3. For a verified, obsolete simulation, use an authorized offline recovery with a private backup and a conditional transaction. Stop on a mismatched row, an intervening order or unexplained exposure. Keep the order history. Never manufacture a closing fill, clear a safety stop, or assign a tenant based on a filename alone.
+4. After restart, require the selected runner, a fresh position and order poll, an ACTIVE checkpoint and HTTP 200 at `/readyz`. Check safety state separately. End-of-day cancellation can inspect the full order history, but only nonterminal orders belong in the active-order list.
+
+For the recovered incident, the historical book contained 11 completed simulated orders. A single old short matched the historical SHADOW acknowledgement. A later simulated cover was rejected with zero filled units. The exact contract, quantity, SHADOW operating window, submission records and absence of conflicting trade evidence identified the reconstructed ownership and reservation. The original book and matched rows were backed up and verified before retirement. The recovery preserved all 11 orders, cumulative fees, realized results and order sequence. No change to the kill switch or historical LIVE trades was required.
+
+Run the PostgreSQL process tests in Windows PowerShell with PostgreSQL tools on the path.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B tests\integration\test_mode_checkpoint_postgres.py
+```
 
 ## Effective settings and decisions
 
@@ -208,7 +269,7 @@ The second cancellation loses the race to the scheduled fill. Both modes return 
 
 ### Finding the first difference
 
-The [comparison helper](../tests/integration/parity_trace.py) assigns order numbers in first-seen order and measures milliseconds from the replay start. It compares structured fields from the [EMA20](../tests/integration/test_ema20_mode_replay.py), order and [risk](../tests/integration/test_shadow_live_parity.py) scenarios. It reports the first differing field or missing event. For example, a changed exit prints `event 2 (exit) price_paise SHADOW=9000 LIVE=9025`. The risk replay checks the peak, drawdown and kill-switch decision at both marks. Historical sessions and production broker timing remain unverified.
+The [comparison helper](../tests/integration/parity_trace.py) assigns order numbers in first-seen order and measures milliseconds from the replay start. It compares structured fields from the [EMA20](../tests/integration/test_ema20_mode_replay.py), order and [risk](../tests/integration/test_shadow_live_parity.py) scenarios. It reports the first differing field or missing event. For example, a changed exit prints `event 2 (exit) price_paise SHADOW=9000 LIVE=9025`. The risk replay checks the peak, drawdown and kill-switch decision at both marks. The historical baseline above covers retained observations. Full strategy regeneration and production broker timing remain unverified.
 
 ### Isolated Docker restart
 

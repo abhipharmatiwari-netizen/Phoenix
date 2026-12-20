@@ -609,3 +609,101 @@ async def test_virtual_fills_require_a_fresh_matching_quote(
     else:
         assert response.filled_quantity == 0
         assert (await client.get_positions()).positions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upstream_ms,queue_ms,accepted", [(119000, 2000, False), (300, 200, True)])
+async def test_websocket_delay_through_valuation_and_exit_consumers(
+    loss_case, monkeypatch, tmp_path, upstream_ms, queue_ms, accepted,
+):
+    import struct
+    import requests
+    from app.core.signal_metrics import get_labeled_metrics
+    from app.runners import multi_instrument_stream as stream
+    from app.runners.stream_event_queue import LatestPerKeyDispatcher, StreamEventQueue
+
+    # The SmartAPI package may try to discover the public IP on import.
+    monkeypatch.setattr(requests, "get", Mock(side_effect=OSError("offline")))
+    from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+
+    c = loss_case
+    now = c.now.replace(microsecond=0)
+    received = now - timedelta(milliseconds=queue_ms)
+    exchange = received - timedelta(milliseconds=upstream_ms)
+    wire = struct.pack("<BB25sqqq", 1, 2, b"123", 1, int(exchange.timestamp() * 1000), 89780)
+    sdk = SmartWebSocketV2.__new__(SmartWebSocketV2)
+    message = sdk._parse_binary_data(wire)
+    assert message["exchange_timestamp"] == int(exchange.timestamp() * 1000)
+    message["last_traded_timestamp"] = int(received.timestamp() * 1000)
+    monkeypatch.setattr(stream, "datetime", SimpleNamespace(
+        now=lambda tz: received, fromtimestamp=datetime.fromtimestamp,
+    ))
+    monotonic = iter([0.0, queue_ms / 1000])
+    monkeypatch.setattr(stream, "time", SimpleNamespace(monotonic=lambda: next(monotonic)))
+    monkeypatch.setattr(stream, "dashboard_bus", c.bus)
+    monkeypatch.setattr("app.hub.exit_engines.dashboard_bus", c.bus)
+    metrics = get_labeled_metrics()
+    metrics.reset_for_tests()
+    queue = StreamEventQueue()
+    dispatcher = LatestPerKeyDispatcher(queue, overload_threshold=0)
+    delivered = []
+
+    def deliver(payload, *, quote_time):
+        assert str(payload["token"]) == META["token"]
+        delivered.append(stream._publish_market_tick(
+            label=LABEL, meta=META, ltp=payload["last_traded_price"] / 100,
+            quote_time=quote_time, now=now, metrics=metrics,
+        ))
+
+    stream._queue_market_tick(message, event_queue=queue, tick_dispatcher=dispatcher,
+                              metrics=metrics, process_tick=deliver)
+    message["last_traded_price"] = 1
+    queue.start()
+    try:
+        queue.submit_and_wait(lambda: None, timeout=5)
+    finally:
+        queue.close()
+    assert delivered == [accepted]
+    labels = {"queue": "stream"}
+    assert metrics.gauge_value("stream_tick_upstream_lag_ms", labels=labels) == upstream_ms
+    assert metrics.gauge_value("stream_tick_processing_lag_ms", labels=labels) == queue_ms
+    if not accepted:
+        assert metrics.counter_value("stream_quote_rejected_total", labels={"reason": "stale_quote"}) == 1
+    expected = pytest.approx(2092.50) if accepted else None
+    price, _ = c.bus.get_fresh_contract_price(symbol=SYMBOL, as_of=now)
+    assert price == (897.80 if accepted else None)
+    runner, store = _runner(c.mode)
+    positions = store.get_positions("test")
+    runner._sync_pnl_from_positions(positions)
+    assert runner._pnl_engine.get_current_total_pnl(tenant_id="test", broker_account_id="test") == expected
+    assert c.risk.evaluate_account_loss(now=now, force=True)["unrealized_pnl"] == expected
+    assert PositionTrailingLockEngine._compute_unrealized_pnl(positions[0], SYMBOL) == expected
+    if c.mode == "SHADOW":
+        monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))
+        monkeypatch.setenv("SHADOW_FILL_LATENCY_MS", "0")
+        monkeypatch.setenv("SHADOW_PARTIAL_FILL_PROB", "0")
+        client = ShadowBrokerClient(_account())
+        response = await client.place_order(OrderRequest(
+            symbol=SYMBOL, symbol_token="123", side=OrderSide.BUY, quantity=30,
+            order_type=OrderType.MARKET, product_type=ProductType.INTRADAY, time_in_force=TimeInForce.DAY,
+        ))
+        assert response.status == ("FILLED" if accepted else "REJECTED")
+
+
+def test_invalid_or_older_delivery_cannot_replace_a_verified_mark(quotes, monkeypatch):
+    from app.core.signal_metrics import get_labeled_metrics
+    from app.runners import multi_instrument_stream as stream
+
+    now = datetime.now(timezone.utc)
+    metrics = get_labeled_metrics()
+    metrics.reset_for_tests()
+    monkeypatch.setattr(stream, "dashboard_bus", quotes)
+    quotes.record_tick(LABEL, 100, now)
+    for stamp in [None, 0, 1700000000, True, "bad", int(now.timestamp() * 1000) + 60000]:
+        stream._queue_market_tick({"exchange_timestamp": stamp}, event_queue=None, tick_dispatcher=None,
+                                  metrics=metrics, process_tick=None)
+    assert metrics.counter_value("stream_quote_rejected_total", labels={"reason": "invalid_timestamp"}) == 5
+    assert metrics.counter_value("stream_quote_rejected_total", labels={"reason": "future_quote"}) == 1
+    assert not stream._publish_market_tick(label=LABEL, meta=META, ltp=12,
+                                           quote_time=now - timedelta(seconds=2), now=now, metrics=metrics)
+    assert quotes.get_fresh_contract_price(symbol=SYMBOL, as_of=now) == (100, LABEL)

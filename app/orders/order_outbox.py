@@ -109,6 +109,9 @@ class OrderSubmissionOutbox(Protocol):
     def mark_terminal_by_broker_order(
         self,
         *,
+        tenant_id: TenantId,
+        strategy_id: StrategyId,
+        hub_order_id: str,
         broker_account_id: BrokerAccountId,
         broker_order_id: str,
         terminal_status: str,
@@ -353,7 +356,9 @@ class InMemoryOrderSubmissionOutbox:
     def has_active_submissions(self, broker_account_id: BrokerAccountId) -> bool:
         with self._lock:
             return any(
-                record.broker_account_id == broker_account_id and record.status in _ACTIVE_OUTBOX_STATUSES
+                record.broker_account_id == broker_account_id and record.status not in {
+                    OUTBOX_STATUS_TERMINAL_FILL, OUTBOX_STATUS_TERMINAL_NON_FILL,
+                }
                 for record in self._records.values()
             )
 
@@ -513,6 +518,9 @@ class InMemoryOrderSubmissionOutbox:
     def mark_terminal_by_broker_order(
         self,
         *,
+        tenant_id: TenantId,
+        strategy_id: StrategyId,
+        hub_order_id: str,
         broker_account_id: BrokerAccountId,
         broker_order_id: str,
         terminal_status: str,
@@ -522,11 +530,14 @@ class InMemoryOrderSubmissionOutbox:
         target_account = str(broker_account_id or "")
         target_order_id = str(broker_order_id or "").strip()
         with self._lock:
-            for key, record in list(self._records.items()):
-                if record.broker_account_id != target_account:
-                    continue
-                if str(record.broker_order_id or "").strip() != target_order_id:
-                    continue
+            matches = [
+                (key, row) for key, row in self._records.items()
+                if (row.tenant_id, row.broker_account_id, row.strategy_id, row.hub_order_id,
+                    str(row.broker_order_id or "").strip())
+                == (tenant_id, target_account, strategy_id, hub_order_id, target_order_id)
+            ]
+            if len(matches) == 1 and target_order_id and hub_order_id:
+                key, record = matches[0]
                 next_record = OrderOutboxRecord(
                     **{
                         **record.__dict__,
@@ -607,8 +618,8 @@ class PostgresOrderSubmissionOutbox:
             with conn.cursor() as cur:
                 cur.execute(
                     f"SELECT 1 FROM {self._table} WHERE broker_account_id = %s "
-                    "AND status = ANY(%s) LIMIT 1",
-                    (str(broker_account_id), list(_ACTIVE_OUTBOX_STATUSES)),
+                    "AND (status IS NULL OR status <> ALL(%s)) LIMIT 1",
+                    (str(broker_account_id), [OUTBOX_STATUS_TERMINAL_FILL, OUTBOX_STATUS_TERMINAL_NON_FILL]),
                 )
                 return cur.fetchone() is not None
 
@@ -942,19 +953,36 @@ class PostgresOrderSubmissionOutbox:
     def mark_terminal_by_broker_order(
         self,
         *,
+        tenant_id: TenantId,
+        strategy_id: StrategyId,
+        hub_order_id: str,
         broker_account_id: BrokerAccountId,
         broker_order_id: str,
         terminal_status: str,
         updated_at: datetime,
         recovery_action: Optional[str] = None,
     ) -> Optional[OrderOutboxRecord]:
+        # Historical virtual books can reuse a broker ID. One terminal
+        # report must never rewrite a different submission's history.
+        if not hub_order_id or not str(broker_order_id or "").strip():
+            return None
         sql = f"""
+            WITH candidates AS (
+                SELECT submission_key FROM {self._table}
+                WHERE tenant_id = %(tenant_id)s AND broker_account_id = %(broker_account_id)s
+                  AND strategy_id = %(strategy_id)s AND hub_order_id = %(hub_order_id)s
+                  AND broker_order_id = %(broker_order_id)s
+                LIMIT 2
+            )
             UPDATE {self._table}
             SET status = %(status)s,
                 updated_at = %(updated_at)s,
                 recovery_action = %(recovery_action)s
             WHERE broker_account_id = %(broker_account_id)s
+              AND tenant_id = %(tenant_id)s AND strategy_id = %(strategy_id)s
+              AND hub_order_id = %(hub_order_id)s
               AND broker_order_id = %(broker_order_id)s
+              AND submission_key = (SELECT min(submission_key) FROM candidates HAVING count(*) = 1)
             RETURNING
                 tenant_id,
                 broker_account_id,
@@ -975,6 +1003,9 @@ class PostgresOrderSubmissionOutbox:
         """
         payload = {
             "status": _outbox_status_from_terminal_status(terminal_status),
+            "tenant_id": str(tenant_id),
+            "strategy_id": str(strategy_id),
+            "hub_order_id": str(hub_order_id),
             "updated_at": _to_utc(updated_at),
             "recovery_action": recovery_action,
             "broker_account_id": str(broker_account_id),

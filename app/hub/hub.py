@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Set
 from app.brokers.factory import create_broker_client
 from app.config.settings import get_settings
 from app.core.execution_mode import process_trade_mode, shadow_mode_conflict
+from app.brokers.shadow_client import ShadowSnapshotError
 from app.core.identifiers import BrokerAccountId
 from app.core.logging_utils import log_event
 from app.data.state_store import StateStore
@@ -181,13 +182,20 @@ class Hub:
             return False
         committed = False
         try:
-            # The broker keeps polling while PostgreSQL obtains its row lock.
-            # Roll back if that newer evidence invalidates the flat snapshot.
+            # A pending reservation, ownership update or late fill can arrive
+            # while waiting for the checkpoint lock. Re-read durable evidence
+            # with dispatch reserved, then check the latest poll before commit.
+            def latest_blocker():
+                return (
+                    adapter_error(runner)
+                    or snapshot_blocker(runner, leaving_shadow=leaving_shadow)
+                    or self._mode_check(runner, leaving_shadow=leaving_shadow)
+                    or snapshot_blocker(runner, leaving_shadow=leaving_shadow)
+                )
+
             await self._save_mode(
                 account, requested, "VERIFYING" if replace else "ACTIVE",
-                blocker=lambda: adapter_error(runner) or snapshot_blocker(
-                    runner, leaving_shadow=leaving_shadow,
-                ),
+                blocker=latest_blocker,
             )
             committed = True
         except ModeEvidenceChanged as exc:
@@ -640,10 +648,11 @@ class Hub:
                     continue
                 if not await self._restore_mode(account.tenant_id, broker_account_id, mode):
                     continue
-                broker_client = create_broker_client(
-                    account=account,
-                    runtime_mode=mode,
-                )
+                try:
+                    broker_client = create_broker_client(account=account, runtime_mode=mode)
+                except ShadowSnapshotError:
+                    self._hold_mode(broker_account_id, "unverified_shadow_snapshot")
+                    continue
                 runner = AccountRunner(
                     tenant_id=tenant.tenant_id,
                     broker_account=account,

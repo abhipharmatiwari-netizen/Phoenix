@@ -1,7 +1,29 @@
 # Layer over docker-compose.live.single.yml in the same Docker Desktop project.
 # Check all enabled accounts and their active subscriptions are SHADOW first.
 # Keep the same leader lease, Postgres, secret mounts, and loopback dashboard.
+# The shared file requires a host password variable at interpolation time.
+# The SHADOW launcher supplies a non-secret placeholder and these two jobs
+# load the actual password from the same file as the backend.
+x-shadow-pg-job: &shadow-pg-job
+  secrets:
+    - control_plane_pg_password
+  environment:
+    PGPASSWORD: ""
+  entrypoint:
+    - /bin/sh
+    - -ec
+    - |
+      PGPASSWORD="$$(cat /run/secrets/control_plane_pg_password)"
+      test -n "$$PGPASSWORD"
+      export PGPASSWORD
+      exec "$$@"
+    - shadow-pg
+
 services:
+  migrator:
+    <<: *shadow-pg-job
+  db-preflight:
+    <<: *shadow-pg-job
   backend:
     environment:
       TRADE_MODE: "SHADOW"

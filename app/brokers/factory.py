@@ -16,7 +16,7 @@ import logging
 from app.brokers.angel_client import AngelBrokerClient
 from app.brokers.base import BrokerClient
 from app.brokers.secret_loader import resolve_angel_secrets
-from app.brokers.shadow_client import ShadowBrokerClient
+from app.brokers.shadow_client import ShadowBrokerClient, ShadowSnapshotError
 from app.brokers.simulated_client import SimulatedBrokerClient
 from app.core.execution_mode import shadow_mode_conflict
 from app.tenants.models import BrokerAccountModel
@@ -47,7 +47,10 @@ def create_broker_client(
             account.broker_type,
             mode,
         )
-        return ShadowBrokerClient(account)
+        client = ShadowBrokerClient(account)
+        if not client.snapshot_verified:
+            raise ShadowSnapshotError("SHADOW book requires ownership verification")
+        return client
 
     if broker_type == "angel":
         secrets = resolve_angel_secrets(account)

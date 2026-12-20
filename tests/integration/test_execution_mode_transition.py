@@ -1,6 +1,7 @@
 """Issue #404. No credentials, external databases, market feeds or broker calls."""
 
 from datetime import datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 import time
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -19,6 +20,7 @@ from app.core.position_state import PositionState
 from app.dashboard import admin_routes
 from app.dashboard.auth import AdminContext, AdminRole
 from app.hub.hub import Hub
+from app.hub.mode_checkpoint import ModeEvidenceChanged
 from app.hub.exit_engines import ProfitSweepEngine, PositionTrailingLockEngine
 from app.hub.mode_transition import account_blocker
 from app.orders.order_lifecycle import OrderLifecycleService
@@ -645,6 +647,90 @@ async def test_live_destination_holds_on_real_exposure_and_refuses_shadow_exit(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["tenant", "missing", "string", "mode", "corrupt"])
+async def test_shadow_restart_quarantines_legacy_exposure(case, monkeypatch, problem):
+    from app.brokers.factory import create_broker_client
+
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    monkeypatch.setattr("app.hub.hub.create_broker_client", create_broker_client)
+    path = case.shadow._state_path
+    row = dict(symbol=SYMBOL, quantity=-30, execution_mode="SHADOW", virtual=True)
+    payload = dict(version=2, tenant_id="t", broker_account_id="a", orders=[], positions=[row])
+    if problem == "tenant":
+        del payload["tenant_id"]
+    elif problem == "missing":
+        del row["virtual"]
+    elif problem == "string":
+        row["virtual"] = "false"
+    elif problem == "mode":
+        row["execution_mode"] = "LIVE"
+    path.write_text("{" if problem == "corrupt" else json.dumps(payload))
+    original = path.read_bytes()
+    for _ in range(2):
+        await case.hub._reconcile_runners_once()
+        assert case.hub.get_runner("a") is None
+        assert case.hub.mode_transition_blocks == {"a": "unverified_shadow_snapshot"}
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_virtual_destination_cannot_erase_existing_live_owner(case):
+    await change(case, "LIVE")
+    runner = await arrive(case)
+    key, _ = derive_contract_key(request())
+    scope = dict(tenant_id="t", broker_account_id="a", contract_key=key)
+    case.position_ownership_store.apply_fill(**scope, strategy_id="ema20_strategy", signed_qty=-30)
+    for _ in range(2):
+        await poll(case)
+        await case.hub._reconcile_runners_once()
+        assert runner.mode_transition_reason == "unresolved_position_ownership"
+        assert case.position_ownership_store.get_owner(**scope) == "ema20_strategy"
+        assert (await runner.place_order(request())).status == "REJECTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["LIVE", "SHADOW"])
+async def test_late_reservation_prevents_checkpoint_commit(case, monkeypatch, source):
+    old = await change(case, source)
+    await poll(case)
+
+    async def save(account, mode, phase, *, blocker):
+        case.order_submission_outbox.reserve_submission(
+            tenant_id="t", broker_account_id=account, strategy_id="ema20_strategy",
+            submission_key="late", hub_order_id="hub", order_req=request(), contract_key=None,
+            ownership_strategy_id=None, created_at=datetime.now(timezone.utc),
+        )
+        reason = blocker()
+        assert reason == "unresolved_outbox"
+        raise ModeEvidenceChanged(reason)
+
+    monkeypatch.setattr(case.hub, "_save_mode", save)
+    await case.hub._reconcile_runners_once()
+    assert old.mode_transition_reason == "unresolved_outbox"
+    assert case.hub.get_runner("a") is old
+    assert (await old.place_order(request())).status == "REJECTED"
+
+
+@pytest.mark.asyncio
+async def test_live_source_retains_protective_exit_while_shadow_request_is_held(case, monkeypatch):
+    old = await change(case, "LIVE")
+    case.live.get_positions.return_value = [Position(SYMBOL, -30, 950, ProductType.INTRADAY,
+                                                     execution_mode="LIVE", virtual=False)]
+    await poll(case)
+    await case.hub._reconcile_runners_once()
+    assert old.mode_transition_reason == "open_or_unverified_position"
+    transport = AsyncMock(return_value=OrderResponse("protect", "OPEN", "test"))
+    monkeypatch.setattr(old._execution_port, "place", transport)
+    cover = request()
+    cover.side, cover.purpose, cover.origin_execution_mode = OrderSide.BUY, OrderPurpose.EXIT, "SHADOW"
+    assert (await old.place_order(cover)).status == "REJECTED"
+    transport.assert_not_awaited()
+    cover.origin_execution_mode = "LIVE"
+    assert (await old.place_order(cover)).status == "OPEN"
+    transport.assert_awaited_once_with(cover)
+
+
+@pytest.mark.asyncio
 async def test_readyz_summarizes_mode_hold_without_account_info(case, monkeypatch):
     import json
     from app import server
@@ -659,6 +745,32 @@ async def test_readyz_summarizes_mode_hold_without_account_info(case, monkeypatc
     assert resp.status_code == 503 and payload["ready"] is False
     assert payload["reason"] == "mode_transition_pending"
     assert payload["mode_transition_reasons"] == ["awaiting_new_snapshots"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_eod_refresh_does_not_reopen_terminal_shadow_history(case, as_dict):
+    await change(case, "LIVE")
+    runner = await arrive(case)
+    await poll(case)
+    history = [dict(order_id=str(i), status="FILLED", execution_mode="SHADOW", virtual=True)
+               for i in range(11)]
+    book = history if as_dict else [SimpleNamespace(**row) for row in history]
+    case.shadow.get_orders = AsyncMock(return_value=book)
+    case.shadow.cancel_order = AsyncMock(side_effect=AssertionError("already filled"))
+    summary = await runner.cancel_open_intraday_orders(refresh=True)
+    assert summary["attempted"] == 0
+    assert case.state_store.get_orders("a") == []
+    await case.hub._reconcile_runners_once()
+    assert not case.hub.mode_transition_blocks
+    case.shadow.cancel_order.assert_not_awaited()
+    # Keep unfamiliar and pending orders blocking. The refresh may never
+    # promote such a row to terminal merely because it isn't cancellable.
+    other = dict(order_id="other", status="MODIFY PENDING", execution_mode="SHADOW", virtual=True)
+    book.append(other if as_dict else SimpleNamespace(**other))
+    await runner.cancel_open_intraday_orders(refresh=True, statuses={"OPEN"})
+    assert len(case.state_store.get_orders("a")) == 1
+    case.shadow.cancel_order.assert_not_awaited()
 
 
 @pytest.mark.asyncio

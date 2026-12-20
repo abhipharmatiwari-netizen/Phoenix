@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -1318,6 +1319,52 @@ def _set_tick_flow_metrics(
         labels=labels,
         value=1.0 if tick_dispatcher.is_throttling() else 0.0,
     )
+
+
+def _queue_market_tick(message, *, event_queue, tick_dispatcher, metrics, process_tick):
+    """Keep the exchange, socket receipt and queue clocks separate."""
+    received_at = datetime.now(timezone.utc)
+    payload = dict(message)
+    if isinstance(payload.get("ohlc"), dict):
+        payload["ohlc"] = dict(payload["ohlc"])
+    # SmartAPI WebSocket 2.0 offset 35 is the exchange feed time in
+    # milliseconds. Last trade time and depth receipt are different fields.
+    stamp = payload.get("exchange_timestamp")
+    if type(stamp) is not int or not 10**12 <= stamp < 10**13:
+        metrics.inc_counter("stream_quote_rejected_total", labels={"reason": "invalid_timestamp"})
+        return
+    quote_time = datetime.fromtimestamp(stamp / 1000, tz=timezone.utc)
+    upstream_ms = (received_at - quote_time).total_seconds() * 1000
+    metrics.set_gauge("stream_tick_upstream_lag_ms", labels={"queue": "stream"}, value=upstream_ms)
+    if quote_time > received_at:
+        metrics.inc_counter("stream_quote_rejected_total", labels={"reason": "future_quote"})
+        return
+    enqueued = time.monotonic()
+
+    def deliver():
+        queue_ms = max(0.0, (time.monotonic() - enqueued) * 1000)
+        _set_tick_flow_metrics(metrics, event_queue=event_queue, tick_dispatcher=tick_dispatcher,
+                               processing_lag_ms=queue_ms)
+        process_tick(payload, quote_time=quote_time)
+
+    key = "%s:%s" % (payload.get("exchange_type") or "", payload.get("token") or "")
+    action = tick_dispatcher.submit(key, deliver, description="tick")
+    _record_tick_throttle_action(metrics, action)
+    _set_tick_flow_metrics(metrics, event_queue=event_queue, tick_dispatcher=tick_dispatcher)
+
+
+def _publish_market_tick(*, label, meta, ltp, quote_time, now, metrics):
+    """Validate before updating any strategy, indicator, risk or exit consumer."""
+    symbol = meta.get("symbol") or meta.get("tradingsymbol") or meta.get("trading_symbol") or label
+    reason = quote_age_error(symbol, quote_time, as_of=now)
+    if not math.isfinite(ltp) or ltp <= 0:
+        reason = "invalid_price"
+    if not reason and not dashboard_bus.record_tick(label, ltp, quote_time, reject_older=True):
+        reason = "out_of_order"
+    if reason:
+        metrics.inc_counter("stream_quote_rejected_total", labels={"reason": reason})
+        return False
+    return True
 
 
 def _record_tick_throttle_action(metrics: Any, action: str) -> None:
@@ -4440,13 +4487,6 @@ def stream_multi_instruments(
         route_error_state["last_msg"] = message
         route_error_state["last_ts"] = now_mono
 
-    def _copy_tick_message(message: dict) -> dict:
-        payload = dict(message or {})
-        ohlc = payload.get("ohlc")
-        if isinstance(ohlc, dict):
-            payload["ohlc"] = dict(ohlc)
-        return payload
-
     def _dispatch_strategy_ticks(
         label: str,
         ltp: float,
@@ -4483,17 +4523,7 @@ def stream_multi_instruments(
                 strategy.on_tick(label, ltp)
 
     # Process tick data, update indicators, and run strategies.
-    def _process_tick_message(
-        message: dict, *, enqueued_mono: Optional[float] = None,
-        received_at: Optional[datetime] = None,
-    ):
-        if enqueued_mono is not None:
-            _set_tick_flow_metrics(
-                tick_metrics,
-                event_queue=event_queue,
-                tick_dispatcher=tick_dispatcher,
-                processing_lag_ms=(time.monotonic() - enqueued_mono) * 1000.0,
-            )
+    def _process_tick_message(message: dict, *, quote_time: datetime):
         token = str(message["token"])
         exch_type = message.get("exchange_type")
         label = token_labels_ref["map"].get(token)
@@ -4574,15 +4604,11 @@ def stream_multi_instruments(
         
         # logger.debug(f"✅ [WINDOW] {label} in trading window, processing")
         
+        if not _publish_market_tick(label=label, meta=meta or {}, ltp=ltp, quote_time=quote_time,
+                                    now=ts, metrics=tick_metrics):
+            return
         last_prices[label] = ltp
         executed_tokens_tracker.on_tick(label, ltp)
-
-        # Log dashboard bus update
-        # logger.debug(f"📊 [DASHBOARD] Recording tick for {label}: {ltp}")
-        # Queue delays count toward quote age. Keep the processing clock for
-        # session checks and compare it with the original receipt time.
-        quote_time = received_at or ts
-        dashboard_bus.record_tick(label, ltp, quote_time)
 
         if getattr(settings, "position_trailing_lock_tick_enabled", False):
             tick_symbol = None
@@ -4731,28 +4757,8 @@ def stream_multi_instruments(
 
     def on_data(wsapp, message: dict):
         try:
-            received_at = datetime.now(timezone.utc)
-            payload = _copy_tick_message(message)
-            enqueued_mono = time.monotonic()
-            token_key = "%s:%s" % (
-                str(payload.get("exchange_type") or ""),
-                str(payload.get("token") or ""),
-            )
-            action = tick_dispatcher.submit(
-                token_key,
-                lambda payload=payload, enqueued_mono=enqueued_mono: _process_tick_message(
-                    payload,
-                    enqueued_mono=enqueued_mono,
-                    received_at=received_at,
-                ),
-                description="tick",
-            )
-            _record_tick_throttle_action(tick_metrics, action)
-            _set_tick_flow_metrics(
-                tick_metrics,
-                event_queue=event_queue,
-                tick_dispatcher=tick_dispatcher,
-            )
+            _queue_market_tick(message, event_queue=event_queue, tick_dispatcher=tick_dispatcher,
+                               metrics=tick_metrics, process_tick=_process_tick_message)
         except Exception as exc:
             logger.exception("Failed to enqueue tick event: %s", exc)
 

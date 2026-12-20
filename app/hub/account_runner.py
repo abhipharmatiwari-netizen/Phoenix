@@ -500,6 +500,8 @@ class AccountRunner:
             started = self._last_positions_sync_ts
             self._verified_positions_at = 0.0
             result = await self._broker_client.get_positions()
+            # Local snapshot receipt. Never use this as a market quote time.
+            received_at = datetime.now(timezone.utc)
 
         if not isinstance(result, PositionsFetchResult):
             result = PositionsFetchResult(
@@ -523,7 +525,11 @@ class AccountRunner:
             ownership_ok = True
             self._last_positions = positions
             self._state_store.set_positions(self._broker_account_id, positions)
-            if self._position_ownership_store is not None:
+            # A newly selected simulator cannot invalidate a previous
+            # runner's durable ownership or an outstanding reservation.
+            if self._position_ownership_store is not None and not (
+                self._destination_pending and self.runtime_mode == "SHADOW"
+            ):
                 try:
                     reconcile_result = self._position_ownership_store.reconcile_broker_positions(
                         tenant_id=self._tenant_id,
@@ -576,7 +582,7 @@ class AccountRunner:
             self._state_store.update_positions_status(
                 self._broker_account_id,
                 status="OK",
-                last_ok_ts=datetime.now(timezone.utc).isoformat(),
+                last_ok_ts=received_at.isoformat(),
                 last_count=len(positions),
                 error_reason=None,
                 blocked_ts=None,
@@ -873,7 +879,8 @@ class AccountRunner:
     def _derive_active_orders(orders: list[OrderStatus]) -> list[OrderStatus]:
         active_orders: list[OrderStatus] = []
         for order in orders:
-            status = str(getattr(order, "status", "") or "").strip().upper()
+            value = order.get("status") if isinstance(order, dict) else getattr(order, "status", "")
+            status = str(value or "").strip().upper()
             if status in _TERMINAL_ORDER_STATUSES:
                 continue
             active_orders.append(order)
@@ -914,7 +921,9 @@ class AccountRunner:
             try:
                 orders = list(await self._broker_client.get_orders())
                 self._last_orders = orders  # type: ignore[assignment]
-                self._state_store.set_orders(self._broker_account_id, orders)  # type: ignore[arg-type]
+                # EOD cancellation scans the complete book. A terminal fill
+                # must not reappear as an active order during a mode handoff.
+                self._state_store.set_orders(self._broker_account_id, self._derive_active_orders(orders))
             except Exception as exc:
                 logger.warning(
                     "AccountRunner order refresh failed before cancel pass for %s: %s",

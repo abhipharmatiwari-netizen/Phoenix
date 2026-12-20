@@ -28,25 +28,26 @@ if __name__ == "__main__":
     os.environ["PYTHON_DOTENV_DISABLED"] = "1"
     os.environ["PHOENIX_TEMP_PG_TEST"] = "1"
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider", "--tb=short"]))
+else:
+    # Only pytest collection can import project modules after the isolated bootstrap.
+    from fastapi import HTTPException
 
-from fastapi import HTTPException
-
-from app.data.postgres import connect_with_retry
-from app.hub.hub import Hub
-from app.hub.mode_checkpoint import PostgresModeCheckpoints
-from app.hub.mode_transition import account_blocker
-from app.hub.runtime import _build_profit_lock_manager
-from app.orders.order_lifecycle import OrderLifecycleService
-from app.orders.order_outbox import PostgresOrderSubmissionOutbox
-from app.orders.position_ownership import PostgresPositionOwnershipBackend, PositionOwnershipStore, derive_contract_key
-from app.orders.trade_processed_store import PostgresProcessedTradeStore
-from app.pnl.pnl_engine import ACCOUNT_BOOTSTRAP_STRATEGY_ID, PnLEngine
-from app.pnl.profit_lock import PostgresProfitLockBackend, ProfitLockManager
-from app.pnl.state_store import PostgresPnLStateStore, build_pnl_state_store
-from app.pnl.types import TradeEvent
-from tests.integration.test_execution_mode_transition import (
-    OrderResponse, case, clear, poll, request,
-)
+    from app.data.postgres import connect_with_retry
+    from app.hub.hub import Hub
+    from app.hub.mode_checkpoint import PostgresModeCheckpoints
+    from app.hub.mode_transition import account_blocker
+    from app.hub.runtime import _build_profit_lock_manager
+    from app.orders.order_lifecycle import OrderLifecycleService
+    from app.orders.order_outbox import PostgresOrderSubmissionOutbox
+    from app.orders.position_ownership import PostgresPositionOwnershipBackend, PositionOwnershipStore, derive_contract_key
+    from app.orders.trade_processed_store import PostgresProcessedTradeStore
+    from app.pnl.pnl_engine import ACCOUNT_BOOTSTRAP_STRATEGY_ID, PnLEngine
+    from app.pnl.profit_lock import PostgresProfitLockBackend, ProfitLockManager
+    from app.pnl.state_store import PostgresPnLStateStore, build_pnl_state_store
+    from app.pnl.types import TradeEvent
+    from tests.integration.test_execution_mode_transition import (
+        OrderResponse, case, clear, poll, request,
+    )
 
 pytestmark = pytest.mark.skipif(
     os.getenv("PHOENIX_TEMP_PG_TEST") != "1" or not hasattr(psycopg, "__version__"),
@@ -56,6 +57,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def cluster():
+    yield from _isolated_database()
+
+
+def _isolated_database():
     """Create a private loopback cluster. Never accept an existing DSN or data directory."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PG")}
     with TemporaryDirectory(prefix="phoenix-pg-check-") as work:
@@ -72,7 +77,7 @@ def cluster():
         client_file.chmod(0o600)
         dsn = psycopg.conninfo.make_conninfo(
             host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname="postgres", user="phoenix_test",
-            passfile=str(client_file), sslmode="disable", connect_timeout=3,
+            passfile=str(client_file), sslmode="disable", connect_timeout=15,
         )
         def run(binary, *args):
             exe = shutil.which(binary)
@@ -403,3 +408,86 @@ async def test_restart_during_switch_and_actual_transaction_rollback(case, clust
     assert shadow.mode_transition_reason == "open_or_unverified_position"
     assert (await shadow.place_order(request())).status == "REJECTED"
     assert PostgresModeCheckpoints(cluster).restore("t", "a", "SHADOW").phase == "VERIFYING"
+
+
+def test_terminal_updates_isolate_reused_virtual_ids(cluster):
+    box = PostgresOrderSubmissionOutbox(dsn=cluster)
+    scope = dict(tenant_id="t", broker_account_id="legacy", strategy_id="ema20_strategy")
+    now = datetime.now(timezone.utc)
+    for key in ("old", "new"):
+        box.reserve_submission(**scope, submission_key=key, hub_order_id=key, order_req=request(),
+                               contract_key=None, ownership_strategy_id=None, created_at=now)
+        box.record_response(**scope, submission_key=key, updated_at=now,
+                            response=OrderResponse("reused", "OPEN", "ok"))
+    args = dict(broker_order_id="reused", terminal_status="FILLED", updated_at=now)
+    assert box.mark_terminal_by_broker_order(**scope, hub_order_id="unknown", **args) is None
+    assert box.mark_terminal_by_broker_order(**scope, hub_order_id="new", **args).submission_key == "new"
+    active = [r.submission_key for r in box.list_active_submissions() if r.broker_account_id == "legacy"]
+    assert active == ["old"]
+    assert box.has_active_submissions("legacy")
+
+
+async def _boot_transition(dsn, directory, source, destination, step):
+    """One isolated backend process. All broker I/O uses the fixture's doubles."""
+    with pytest.MonkeyPatch.context() as patch:
+        fixture = case.__wrapped__(patch, Path(directory))
+        c = next(fixture)
+        patch.setattr("app.data.postgres.connect_with_retry", connect_with_retry)
+        patch.setattr("app.data.postgres.get_control_plane_dsn", lambda: dsn)
+        patch.setattr("app.pnl.pnl_engine.insert_daily_pnl_snapshot", lambda _: None)
+        restart(c, dsn)
+        checkpoints = c.hub._mode_checkpoints
+        c.sub = c.sub.model_copy(update={"mode": source if step == "drain" else destination})
+        await c.hub.initialize()
+        if step == "missing":
+            assert c.hub.get_runner("a") is None
+            assert c.hub.mode_transition_blocks["a"] == "prior_runner_evidence_missing"
+            c.sub = c.sub.model_copy(update={"mode": source})
+            await c.hub._reconcile_runners_once()
+        runner = await poll(c)
+        if step != "drain" or source != "LIVE":
+            assert runner.mode_transition_reason and (await runner.place_order(request())).status == "REJECTED"
+        else:
+            assert checkpoints.restore("t", "a", source).phase == "ACTIVE"
+        await c.hub._reconcile_runners_once()
+        assert not runner.mode_transition_reason, c.hub.mode_transition_blocks
+        if step == "verify":
+            assert runner.runtime_mode == destination
+            assert checkpoints.restore("t", "a", destination).phase == "ACTIVE"
+        else:
+            c.sub = c.sub.model_copy(update={"mode": destination})
+            await c.hub._reconcile_runners_once()
+            assert checkpoints.restore("t", "a", source).phase == "DRAINING"
+            assert runner.mode_transition_reason
+            if step == "missing":
+                await poll(c)
+                await c.hub._reconcile_runners_once()
+                assert c.hub.get_runner("a") is None, c.hub.mode_transition_blocks
+                assert checkpoints.restore("t", "a", destination).phase == "VERIFYING"
+        with pytest.raises(StopIteration):
+            next(fixture)
+
+
+def test_backend_process_restarts_in_both_directions(tmp_path):
+    # Use a separate cluster so none of the intentionally unresolved fixtures
+    # in the rollback tests can qualify a fresh runner.
+    from contextlib import contextmanager
+    worker = """
+import asyncio, os, sys, psycopg
+sys.path.insert(0, os.getcwd())
+from tests.integration.test_mode_checkpoint_postgres import _boot_transition
+asyncio.run(_boot_transition(sys.stdin.read(), *sys.argv[1:]))
+"""
+    env = {k: v for k, v in os.environ.items() if k.upper() in
+           {"PATH", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "LOCALAPPDATA", "WINDIR"}}
+    env.update(PYTHON_DOTENV_DISABLED="1", APP_LOG_DIR=str(tmp_path))
+    with contextmanager(_isolated_database)() as dsn:
+        for source, dest in (("SHADOW", "LIVE"), ("LIVE", "SHADOW")):
+            for step in ("drain", "missing", "verify"):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", worker, str(tmp_path), source, dest, step],
+                    input=dsn, cwd=ROOT, env=env, text=True, capture_output=True, timeout=120,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode:
+                    pytest.fail(f"{source} {step} failed: {result.stderr[-1200:]}")

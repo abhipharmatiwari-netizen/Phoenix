@@ -1754,7 +1754,7 @@ class OrderLifecycleService:
     def _mark_outbox_terminal(
         self,
         *,
-        broker_account_id: BrokerAccountId,
+        ctx: SubmissionContext,
         broker_order_id: str,
         terminal_status: str,
         recovery_action: Optional[str] = None,
@@ -1764,7 +1764,10 @@ class OrderLifecycleService:
             return
         try:
             self._submission_outbox.mark_terminal_by_broker_order(
-                broker_account_id=broker_account_id,
+                tenant_id=ctx.tenant_id,
+                strategy_id=ctx.strategy_id,
+                hub_order_id=ctx.hub_order_id,
+                broker_account_id=ctx.broker_account_id,
                 broker_order_id=broker_order_id,
                 terminal_status=terminal_status,
                 updated_at=(updated_at or self._clock.now_utc()),
@@ -1970,7 +1973,7 @@ class OrderLifecycleService:
                 return
             self._release_submission_lock(ctx)
             self._mark_outbox_terminal(
-                broker_account_id=ctx.broker_account_id,
+                ctx=ctx,
                 broker_order_id=broker_order_id,
                 terminal_status=str(order.status or ""),
                 recovery_action=transition_source,
@@ -2139,7 +2142,7 @@ class OrderLifecycleService:
         self._mark_processed(order_key, processed_at=trade_time)
         self._invalidate_account_snapshot_cache(ctx.broker_account_id)
         self._mark_outbox_terminal(
-            broker_account_id=ctx.broker_account_id,
+            ctx=ctx,
             broker_order_id=broker_order_id,
             terminal_status=str(terminal_status or lifecycle_state.value),
             recovery_action=transition_source,
