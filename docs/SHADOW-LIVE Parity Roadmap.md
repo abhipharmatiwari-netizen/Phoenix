@@ -195,7 +195,7 @@ Run the PostgreSQL process tests in Windows PowerShell with PostgreSQL tools on 
 
 ## Effective settings and decisions
 
-The [paired settings tests](../tests/integration/test_mode_settings_parity.py) use synthetic amounts. They establish precedence in the tested components. They do not report the limits loaded by a deployed account.
+The [paired settings tests](../tests/integration/test_mode_settings_parity.py) use synthetic balances and account identifiers. They exercise both precedence examples and the limits observed in the running SHADOW deployment. The [Phase 3 checks](#phase-3-risk-verification-on-20-december-2026) distinguish the two.
 
 | Consumer | Source and verified behavior |
 | --- | --- |
@@ -211,6 +211,36 @@ Run the focused checks in PowerShell. The second command requires installed Post
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/integration/test_mode_settings_parity.py tests/integration/test_execution_mode_transition.py tests/config/test_runtime_config.py tests/data/test_schema_guard.py tests/risk/test_capital_engine.py
 .\.venv\Scripts\python.exe -I -B tests/integration/test_mode_checkpoint_postgres.py
 ```
+
+## Phase 3 risk verification on 20 December 2026
+
+Read-only checks on the SHADOW deployment at `f5c09bd` compared the container environment, its strategy YAML and the enabled PostgreSQL account. Runtime overrides and automatic runtime override activation were disabled. These values describe the inspected deployment only. The recovered historical sessions lack enough configuration evidence to establish every original setting.
+
+| Protection | Effective setting and paired check |
+| --- | --- |
+| Sizing | All six underlying-specific EMA20 settings selected one lot. The YAML trade and open caps were one lot each. Capital resizing was enabled. |
+| Capital | The account limits in Docker matched PostgreSQL. The order cap was ₹500,000 and gross exposure cap was ₹1,000,000. The capital engine accepted the exact caps and rejected one paisa more. Short-option margin was enforced with a ₹200,000 minimum per lot. |
+| Daily loss | PostgreSQL, Docker and YAML agreed on ₹10,000. Both realized and floating cases held at ₹9,999.99 loss and tripped at ₹10,000 with drawdown isolated. The ₹5,000 case remains a separate regression. |
+| Drawdown | YAML supplied ₹2,500. The runtime had no overriding environment value. Checks cover zero and positive peaks at ₹2,499.99 and ₹2,500. With both loss limits enabled, drawdown can trip first. |
+| Account profit lock | The SIMPLE sweep uses realized P&L. It arms at ₹10,000 and allows 10% giveback, with signal checking enabled. At a ₹12,000 peak the floor is ₹10,800. An entry check cannot start the protective sweep cooldown. |
+| Position trailing | Tick evaluation and periodic trailing were enabled with a ₹500 activation floor and 10% giveback. A ₹600 peak holds at ₹540 and breaches at ₹539.99. |
+| Session close | The NFO fixture held at 15:19:59 IST and allowed the end-of-day exit at 15:20:00. The inspected deployment excludes MCX from that scheduled exit. |
+
+The [combined replay](../tests/integration/test_shadow_live_parity.py) runs five first-exit orderings per mode for two sets of limits. The second set changes realized P&L from ₹12,000 to ₹10,799.99 alongside the ₹2,337 floating reversal. Both modes trip at ₹3,537.01 total drawdown and send exactly one 30-unit cover through the intercepted transport. The accepted reason matches the first eligible protection. The [EMA20 replay](../tests/integration/test_ema20_mode_replay.py) separately holds one paisa inside the stop and target before testing equality, matching the reason, quantity, realized P&L and retry behavior with scripted fills.
+
+The [amount comparison](../app/core/amounts.py) treats differences of at most ₹0.000000001 as equality to absorb floating-point noise. An exact ₹2,500 loss can otherwise appear as ₹2,499.9999999999995. Tests also check a ₹540.18 trailing floor and a ₹10,800.63 account floor. Stored prices, P&L, configured thresholds and one-paisa differences are preserved.
+
+Under the strict policy a cached stream reading cannot authorize an entry or adjustment with missing Hub P&L. An unreadable open-position basis cannot reduce gross exposure by omission. Dedicated exits still run through position and ownership checks. The [storage tests](../tests/integration/test_mode_checkpoint_postgres.py) exercise denied reads, writes and position deletes against a temporary PostgreSQL cluster and a temporary SHADOW directory. A failed write preserves the observed peak in memory and releases the unused cooldown. The next successful decision survives restart. An unavailable account lock blocks its entries without stopping checks for a second account. A peak never saved before a process crash still requires reconciliation.
+
+Run the focused checks from the repository root. The second command starts its own isolated PostgreSQL cluster and requires local PostgreSQL binaries.
+
+```powershell
+$env:PYTHON_DOTENV_DISABLED = '1'
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/integration/test_shadow_live_parity.py tests/integration/test_mode_settings_parity.py tests/integration/test_ema20_mode_replay.py tests/pnl/test_position_trailing_lock.py tests/test_risk_engine_missing_pnl_fail_closed.py
+.\.venv\Scripts\python.exe -I -B tests/integration/test_mode_checkpoint_postgres.py
+```
+
+These are local decision and recovery checks. The running deployment and its risk settings were left unchanged. Real broker timing, session observation and release approval remain in later phases.
 
 ## Account isolation and recovery checks on 19 December
 

@@ -38,7 +38,7 @@ BAR = datetime(2026, 12, 18, 4, 0, tzinfo=timezone.utc)
 
 
 def replay(mode, patch, directory, *, exit_fill=90.0, slippage_ticks=0, available=200000,
-           reject=False, trace=None):
+           reject=False, trace=None, boundary=None):
     from app.risk import capital_engine
 
     for name, value in {
@@ -196,10 +196,18 @@ def replay(mode, patch, directory, *, exit_fill=90.0, slippage_ticks=0, availabl
         assert len(calls) == 1
         state.update_positions_status("test", status="OK", last_ok_ts=datetime.now(timezone.utc).isoformat(),
                                       last_count=1, error_reason=None, blocked_ts=None, retry_after_seconds=None)
-        dashboard_bus.record_tick(LABEL, 90, datetime.now(timezone.utc))
-        strategy.on_tick(LABEL, 90)
+        mark = 90
+        if boundary:
+            mark = entry.sl_price if boundary == "SL" else entry.tp_price
+            just_inside = mark - 0.01 if boundary == "SL" else mark + 0.01
+            dashboard_bus.record_tick(LABEL, just_inside, datetime.now(timezone.utc))
+            strategy.on_tick(LABEL, just_inside)
+            assert len(calls) == 1 and strategy.position is not None
+        dashboard_bus.record_tick(LABEL, mark, datetime.now(timezone.utc))
+        strategy.on_tick(LABEL, mark)
         assert len(calls) == 2
-        assert calls[1].exit_reason == "TP" and calls[1].tag == "EMA20_EXIT_TP"
+        expected_reason = boundary or "TP"
+        assert (calls[1].exit_reason, calls[1].tag) == (expected_reason, "EMA20_EXIT_" + expected_reason)
         assert calls[1].idempotency_key
         _, retry = asyncio.run(runtime.order_router.submit_order("tenant", "test", strategy._strategy_id, calls[1]))
         assert retry.status == "REJECTED" and retry.message == "exit_order_missing_position_evidence"
@@ -254,6 +262,22 @@ def test_matched_ema20_round_trip_and_changed_exit_fill(monkeypatch, tmp_path):
     assert results[0][1:] == ([100, 90], 300.0)
     assert results[2][1:] == ([100, 90.25], 292.50)
     assert results[3][1:] == ([99.95, 90.05], 297.0)
+
+
+def test_exact_ema20_stop_and_target_boundaries(monkeypatch, tmp_path):
+    from app.core.dashboard_bus import DashboardBus
+
+    for reason, price, realized in [("SL", 130, -900), ("TP", 92, 240)]:
+        traces = []
+        for mode in ("SHADOW", "LIVE"):
+            with monkeypatch.context() as patch:
+                patch.setattr(dashboard_bus, "__dict__", DashboardBus().__dict__)
+                traces.append(Trace(BAR))
+                result = replay(mode, patch, tmp_path / reason / mode, exit_fill=price,
+                                trace=traces[-1], boundary=reason)
+                assert result[0][-1] == (SYMBOL, "BUY", "EXIT", 30)
+                assert result[1:] == ([100, price], realized)
+        assert_parity(*traces)
 
 
 def test_paired_insufficient_margin_prevents_submission(monkeypatch, tmp_path):

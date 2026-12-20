@@ -36,7 +36,7 @@ else:
     from app.hub.hub import Hub
     from app.hub.mode_checkpoint import PostgresModeCheckpoints
     from app.hub.mode_transition import account_blocker
-    from app.hub.runtime import _build_profit_lock_manager
+    from app.hub.runtime import _build_position_trailing_backend, _build_profit_lock_manager
     from app.orders.order_lifecycle import OrderLifecycleService
     from app.orders.order_outbox import PostgresOrderSubmissionOutbox
     from app.orders.position_ownership import (
@@ -46,6 +46,7 @@ else:
     )
     from app.orders.trade_processed_store import PostgresProcessedTradeStore
     from app.pnl.pnl_engine import ACCOUNT_BOOTSTRAP_STRATEGY_ID, PnLEngine
+    from app.pnl.position_trailing_lock import PositionTrailingLockManager
     from app.pnl.profit_lock import PostgresProfitLockBackend, ProfitLockManager
     from app.pnl.state_store import PostgresPnLStateStore, build_pnl_state_store
     from app.pnl.types import TradeEvent
@@ -243,6 +244,72 @@ def test_account_pnl_and_peak_recovery_across_modes(cluster, tmp_path, monkeypat
         assert manager.handoff_blocker("t", "replay") is None
         decision = _lock(manager, peak * 0.9 - 0.01, "replay")
         assert decision.peak_total_pnl == peak and decision.exit_required
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
+@pytest.mark.parametrize("kind", ["account", "position"])
+def test_protection_storage_failure_and_recovery(cluster, tmp_path, monkeypatch, mode, kind):
+    """Exercise the actual durable stores. No connection to a trading account."""
+    monkeypatch.setenv("TRADE_MODE", mode)
+    monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr("app.hub.runtime.get_sweep_state_dsn", lambda _: cluster)
+    settings = SimpleNamespace(default_time_zone="Asia/Kolkata", profit_lock_enabled=True,
+                               position_trailing_lock_enabled=True)
+    account = "phase3-" + kind
+    scope = {"tenant_id": "t", "broker_account_id": account}
+
+    def manager():
+        if kind == "account":
+            return _build_profit_lock_manager(settings)
+        return PositionTrailingLockManager(backend=_build_position_trailing_backend(settings))
+
+    def evaluate(service, value):
+        params = {**scope, "giveback_pct": 0.10, "exit_cooldown_seconds": 60}
+        if kind == "account":
+            return service.evaluate(**params, total_pnl=value, target=10000,
+                                    signal_valid=True, require_signal=True)
+        return service.evaluate(**params, symbol="BANKNIFTY_CE",
+                                current_unrealized_pnl=value, floor_inr=500)
+
+    def interrupt(patch, service, operation):
+        if mode == "LIVE":
+            # Real database errors after a successful connection. Neither
+            # a missing relation nor a denied write means an empty account.
+            option = "search_path=pg_catalog" if operation == "read" else "default_transaction_read_only=on"
+            patch.setattr(service._backend, "_connect", lambda: psycopg.connect(
+                cluster, autocommit=True, options="-c " + option,
+            ))
+            return psycopg.errors.UndefinedTable if operation == "read" else psycopg.errors.ReadOnlySqlTransaction
+
+        def unavailable(*args, **kwargs):
+            raise PermissionError("temporary snapshot error")
+
+        patch.setattr(service._backend, {"read": "_read", "write": "_write", "delete": "_delete"}[operation],
+                      unavailable)
+        return PermissionError
+
+    assert evaluate(manager(), 12000).lock_floor == 10800
+    restored = manager()
+    with monkeypatch.context() as patch:
+        with pytest.raises(interrupt(patch, restored, "read")):
+            evaluate(restored, 0)
+    assert not evaluate(restored, 10800).exit_required
+    with monkeypatch.context() as patch:
+        with pytest.raises(interrupt(patch, restored, "write")):
+            evaluate(restored, 10799.99)
+    # No false cooldown from a failed decision. Persistence makes the next
+    # successful exit visible after a manager restart.
+    assert evaluate(restored, 10799.99).exit_required
+    after = manager()
+    retry = evaluate(after, 10799.99)
+    assert retry.lock_floor == 10800 and not retry.exit_required and retry.exit_reason == "exit_cooldown"
+    if kind == "position":
+        with monkeypatch.context() as patch:
+            with pytest.raises(interrupt(patch, after, "delete")):
+                after.reset_position(**scope, symbol="BANKNIFTY_CE")
+        assert manager().has_unresolved_peak("t", account)
+        after.reset_position(**scope, symbol="BANKNIFTY_CE")
+        assert not manager().has_unresolved_peak("t", account)
 
 
 def restart(c, dsn):

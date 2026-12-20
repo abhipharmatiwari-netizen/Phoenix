@@ -18,11 +18,13 @@ independent and may both be active simultaneously.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Protocol, Tuple, runtime_checkable
 from zoneinfo import ZoneInfo
 
+from app.core.amounts import amount_at_least
 from app.core.identifiers import BrokerAccountId, TenantId
 
 logger = logging.getLogger(__name__)
@@ -143,7 +145,7 @@ class PostgresPositionTrailingLockBackend:
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
                 symbol=symbol,
-                peak_unrealized_pnl=float(row[0] or 0.0),
+                peak_unrealized_pnl=float(row[0]),
                 armed=bool(row[1]),
                 opened_at=row[2],
                 last_update_ts=row[3],
@@ -156,7 +158,7 @@ class PostgresPositionTrailingLockBackend:
                 broker_account_id,
                 symbol,
             )
-            return None
+            raise
         finally:
             conn.close()
 
@@ -184,6 +186,7 @@ class PostgresPositionTrailingLockBackend:
                 state.broker_account_id,
                 state.symbol,
             )
+            raise
         finally:
             conn.close()
 
@@ -198,6 +201,7 @@ class PostgresPositionTrailingLockBackend:
                 broker_account_id,
                 symbol,
             )
+            raise
         finally:
             conn.close()
 
@@ -287,6 +291,11 @@ class PositionTrailingLockManager:
         if state is None:
             loaded = self._backend.load_state(*key)
             if loaded is not None:
+                if ((loaded.tenant_id, loaded.broker_account_id, loaded.symbol) != key
+                        or not math.isfinite(loaded.peak_unrealized_pnl)
+                        or loaded.peak_unrealized_pnl < 0
+                        or (loaded.armed and not loaded.peak_unrealized_pnl)):
+                    raise ValueError("Invalid persisted trailing lock state")
                 self._states[key] = loaded
                 state = loaded
         if state is None or (position_opened_at and state.opened_at != position_opened_at):
@@ -296,8 +305,8 @@ class PositionTrailingLockManager:
                 symbol=key[2],
                 opened_at=position_opened_at or self._now_iso(),
             )
-            self._states[key] = state
             self._persist(state)
+            self._states[key] = state
         return state
 
     def has_unresolved_peak(self, tenant_id: str, broker_account_id: str) -> bool:
@@ -318,8 +327,8 @@ class PositionTrailingLockManager:
     ) -> None:
         """Clear in-memory + persisted state for a closed position."""
         key = self._key(tenant_id, broker_account_id, symbol)
-        self._states.pop(key, None)
         self._backend.delete_state(*key)
+        self._states.pop(key, None)
 
     def evaluate(
         self,
@@ -351,14 +360,19 @@ class PositionTrailingLockManager:
             PositionTrailingLockDecision describing the new peak, the lock
             floor (if armed), and whether an exit is required NOW.
         """
+        if current_unrealized_pnl is None or not math.isfinite(current_unrealized_pnl):
+            raise ValueError("Missing or non-finite position valuation")
+        if not math.isfinite(floor_inr) or not 0 <= giveback_pct <= 1:
+            raise ValueError("Invalid position trailing threshold")
         state = self._get_state(tenant_id, broker_account_id, symbol, position_opened_at)
         now_iso = self._now_iso()
-        cur = float(current_unrealized_pnl or 0.0)
+        cur = float(current_unrealized_pnl)
+        previous_attempt = state.last_exit_attempt_ts
 
         if cur > state.peak_unrealized_pnl:
             state.peak_unrealized_pnl = cur
 
-        if not state.armed and state.peak_unrealized_pnl >= float(floor_inr):
+        if not state.armed and amount_at_least(state.peak_unrealized_pnl, float(floor_inr)):
             state.armed = True
             logger.info(
                 "position_trailing_lock.armed tenant=%s account=%s symbol=%s peak=%.2f floor=%.2f",
@@ -375,7 +389,7 @@ class PositionTrailingLockManager:
 
         if state.armed:
             lock_floor = state.peak_unrealized_pnl * (1.0 - float(giveback_pct))
-            if cur < lock_floor:
+            if not amount_at_least(cur, lock_floor):
                 if exit_cooldown_seconds > 0 and state.last_exit_attempt_ts:
                     try:
                         last_dt = datetime.fromisoformat(state.last_exit_attempt_ts)
@@ -398,7 +412,11 @@ class PositionTrailingLockManager:
                 state.last_exit_attempt_ts = now_iso
 
         state.last_update_ts = now_iso
-        self._persist(state)
+        try:
+            self._persist(state)
+        except Exception:
+            state.last_exit_attempt_ts = previous_attempt
+            raise
 
         return PositionTrailingLockDecision(
             symbol=state.symbol,

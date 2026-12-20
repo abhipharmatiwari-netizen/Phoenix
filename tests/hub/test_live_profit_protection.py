@@ -36,7 +36,7 @@ def test_legacy_oversized_peak_cannot_force_exit_or_silently_disappear(monkeypat
     )
     monkeypatch.setattr(profit_engine, "get_settings", lambda: settings)
     pnl = Mock()
-    pnl.get_session_realized_pnl.return_value = 35000
+    pnl.get_current_realized_pnl.return_value = 35000
     result = profit_engine.ProfitEngine(pnl, profit_lock_manager=manager).check_order_allowed(
         tenant_id="tenant", broker_account_id="account", strategy_id="ema20",
     )

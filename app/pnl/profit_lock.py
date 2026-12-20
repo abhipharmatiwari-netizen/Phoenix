@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Dict, Optional, Protocol, Tuple, runtime_checkable
 from zoneinfo import ZoneInfo
 
+from app.core.amounts import amount_at_least
 from app.core.identifiers import BrokerAccountId, TenantId
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ class PostgresProfitLockBackend:
             )
         except Exception:
             logger.exception("profit_lock: failed to save state for %s/%s", state.tenant_id, state.broker_account_id)
+            raise
         finally:
             conn.close()
 
@@ -217,7 +219,7 @@ class ProfitLockManager:
         now = datetime.now(self._tz)
         return now.strftime("%Y-%m-%d")
 
-    # Persist state to the backend (best-effort).
+    # A failed write must reach the caller before it acts on a decision.
     def _persist(self, state: ProfitLockState) -> None:
         self._backend.save_state(state)
 
@@ -268,6 +270,11 @@ class ProfitLockManager:
         if state is None:
             loaded = self._backend.load_state(str(tenant_id), str(broker_account_id))
             if loaded is not None:
+                if ((loaded.tenant_id, loaded.broker_account_id) != key
+                        or datetime.strptime(loaded.last_reset_date, "%Y-%m-%d").date().isoformat() > today
+                        or not math.isfinite(loaded.peak_total_pnl) or loaded.peak_total_pnl < 0
+                        or loaded.target_reached != (loaded.peak_total_pnl > 0)):
+                    raise ValueError("Invalid persisted profit lock state")
                 self._states[key] = loaded
                 state = loaded
 
@@ -278,8 +285,8 @@ class ProfitLockManager:
                 broker_account_id=str(broker_account_id),
                 last_reset_date=today,
             )
-            self._states[key] = state
             self._persist(state)
+            self._states[key] = state
             logger.info(
                 "profit_lock.state_loaded: tenant=%s account=%s target_reached=False "
                 "peak_total_pnl=0.0 last_reset_date=%s source=%s",
@@ -303,12 +310,17 @@ class ProfitLockManager:
         require_signal: bool,
         exit_cooldown_seconds: float,
         contamination_multiplier: float = 3.0,
+        record_exit_attempt: bool = True,
     ) -> ProfitLockDecision:
+        if total_pnl is None or not math.isfinite(total_pnl):
+            raise ValueError("Missing or non-finite profit lock valuation")
+        if (target is not None and not math.isfinite(target)) or not 0 <= giveback_pct <= 1:
+            raise ValueError("Invalid profit lock threshold")
         state = self._get_state(tenant_id, broker_account_id)
         now = datetime.now(self._tz)
         now_iso = now.isoformat()
 
-        total_val = float(total_pnl or 0.0)
+        total_val = float(total_pnl)
         if target is None or target <= 0:
             state.last_update_ts = now_iso
             self._persist(state)
@@ -322,8 +334,6 @@ class ProfitLockManager:
                 target=target,
             )
 
-        if not math.isfinite(total_val) or not math.isfinite(state.peak_total_pnl):
-            raise ValueError("non-finite profit lock valuation")
         # Preserve legacy evidence for reconciliation. Size alone cannot prove
         # that a peak is invalid or justify an exit from an unverified peak.
         if (self._unverified_peak(state, target, contamination_multiplier)
@@ -337,7 +347,7 @@ class ProfitLockManager:
                 signal_valid=signal_valid, target=target,
             )
 
-        if not state.target_reached and total_val >= float(target):
+        if not state.target_reached and amount_at_least(total_val, float(target)):
             state.target_reached = True
             state.peak_total_pnl = total_val
 
@@ -355,7 +365,7 @@ class ProfitLockManager:
             if require_signal and signal_valid is False:
                 exit_required = True
                 exit_reason = "signal_invalid"
-            elif total_val < lock_floor:
+            elif not amount_at_least(total_val, lock_floor):
                 exit_required = True
                 exit_reason = "giveback_breach"
 
@@ -371,11 +381,19 @@ class ProfitLockManager:
                     except Exception:
                         pass
 
-            if exit_required:
-                state.last_exit_attempt_ts = now_iso
-
+        # The entry guard shares the peak with the sweep. Checking an entry
+        # must never consume the sweep's first opportunity to exit.
+        previous_attempt = state.last_exit_attempt_ts
+        if exit_required and record_exit_attempt:
+            state.last_exit_attempt_ts = now_iso
         state.last_update_ts = now_iso
-        self._persist(state)
+        try:
+            self._persist(state)
+        except Exception:
+            # Keep a newly observed high for the retry, without suppressing
+            # an exit that could not be authorized by the durable store.
+            state.last_exit_attempt_ts = previous_attempt
+            raise
 
         return ProfitLockDecision(
             lock_active=state.target_reached,

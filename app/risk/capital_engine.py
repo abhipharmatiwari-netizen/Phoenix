@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.brokers.base import Balance, OrderRequest, Position
 from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
+from app.core.amounts import amount_at_least
 from app.core.feature_flags import load_stability_feature_flags
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.logging_utils import log_event
@@ -199,10 +201,14 @@ class CapitalEngine:
                     price = float(reference_price)
             except Exception:
                 price = 0.0
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             return requested_qty, "price_unavailable_for_sizing"
 
-        max_qty = int(float(cfg.max_notional_per_order) // price)
+        limit = float(cfg.max_notional_per_order)
+        max_qty = int(limit // price)
+        # Float floor division can discard a whole lot at an exact cap.
+        if amount_at_least(limit, (max_qty + 1) * price):
+            max_qty += 1
         if max_qty <= 0:
             return 0, "max_notional_too_low_for_price"
 
@@ -360,10 +366,13 @@ class CapitalEngine:
                 price_source = "reference_price"
         order_notional: Optional[float] = None
         gross_exposure_after: Optional[float] = None
-        balance_total: Optional[float] = balance.total if balance is not None else None
-        available_capital: Optional[float] = (
-            float(balance.available) if balance is not None else None
-        )
+        try:
+            balance_total = float(balance.total) if balance is not None else None
+            available_capital = float(balance.available) if balance is not None else None
+            if balance is not None and not (math.isfinite(balance_total) and math.isfinite(available_capital)):
+                balance_total = available_capital = None
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            balance_total = available_capital = None
         required_capital: Optional[float] = None
         shadow_blocked = False
 
@@ -372,7 +381,7 @@ class CapitalEngine:
             reason = "quantity_must_be_positive"
             reason_code = "INVALID_QUANTITY"
 
-        account_data_missing = balance is None or positions is None
+        account_data_missing = available_capital is None or positions is None
 
         if allowed and account_data_missing:
             fail_closed = bool(
@@ -408,7 +417,7 @@ class CapitalEngine:
                 reason = "balance_or_positions_missing_allowing_order"
                 reason_code = "MISSING_STATE"
 
-        if allowed and price <= 0 and not account_data_missing:
+        if allowed and (not math.isfinite(price) or price <= 0) and not account_data_missing:
             fail_closed_on_missing_price = bool(
                 getattr(
                     runtime_settings,
@@ -451,11 +460,11 @@ class CapitalEngine:
                 reason = "notional_unknown_allowing_order"
                 reason_code = "MISSING_PRICE"
 
-        if allowed and price > 0 and not account_data_missing:
+        if allowed and math.isfinite(price) and price > 0 and not account_data_missing:
             order_notional = price * order.quantity
             if (
                 cfg.max_notional_per_order is not None
-                and order_notional > cfg.max_notional_per_order
+                and not amount_at_least(cfg.max_notional_per_order, order_notional)
             ):
                 allowed = False
                 reason = f"order_notional_exceeds_limit_{order_notional:.2f}_gt_{cfg.max_notional_per_order:.2f}"
@@ -471,11 +480,21 @@ class CapitalEngine:
             gross = 0.0
             for pos in positions:
                 try:
+                    if pos.quantity == 0:
+                        continue
+                    if not math.isfinite(pos.quantity) or not math.isfinite(pos.avg_price) or pos.avg_price <= 0:
+                        raise ValueError("Invalid open position basis")
                     gross += abs(pos.quantity * pos.avg_price)
-                except Exception:
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    if getattr(runtime_settings, "capital_fail_closed_on_missing_state", False):
+                        allowed = False
+                        reason = "invalid_position_exposure_fail_closed"
+                        reason_code = "MISSING_STATE"
+                        break
                     continue
-            gross_exposure_after = gross + order_notional
-            if gross_exposure_after > cfg.max_gross_exposure:
+            if allowed:
+                gross_exposure_after = gross + order_notional
+            if gross_exposure_after is not None and not amount_at_least(cfg.max_gross_exposure, gross_exposure_after):
                 allowed = False
                 reason = f"gross_exposure_exceeds_limit_{gross_exposure_after:.2f}_gt_{cfg.max_gross_exposure:.2f}"
                 reason_code = "GROSS_EXPOSURE"
@@ -496,7 +515,7 @@ class CapitalEngine:
             if (
                 required_capital is not None
                 and available_capital is not None
-                and available_capital < required_capital
+                and not amount_at_least(available_capital, required_capital)
             ):
                 if margin_mode == "ENFORCE":
                     allowed = False

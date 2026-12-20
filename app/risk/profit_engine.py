@@ -5,10 +5,12 @@ ProfitEngine: optional daily profit target guard to block new orders.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
+from app.core.amounts import amount_at_least
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.logging_utils import log_event
 from app.data.state_store import StateStore
@@ -73,10 +75,18 @@ class ProfitEngine:
         if target is None or target <= 0:
             return ProfitDecision(allowed=True, reason="profit_target_not_configured")
 
-        realized_pnl = self._pnl_engine.get_session_realized_pnl(
-            tenant_id=tenant_id,
-            broker_account_id=broker_account_id,
-        )
+        # Use the same nullable value as the SIMPLE sweep. The session
+        # display helper maps an absent snapshot to zero.
+        try:
+            realized_pnl = self._pnl_engine.get_current_realized_pnl(
+                tenant_id=tenant_id,
+                broker_account_id=broker_account_id,
+            )
+            if realized_pnl is None or not math.isfinite(realized_pnl):
+                return ProfitDecision(False, "profit_pnl_unavailable")
+        except Exception as exc:
+            logger.error("Profit snapshot unavailable (%s)", type(exc).__name__)
+            return ProfitDecision(False, "profit_pnl_unavailable")
 
         signal_valid = None
         if self._state_store is not None:
@@ -93,24 +103,29 @@ class ProfitEngine:
             self._profit_lock_manager is not None
             and getattr(settings, "profit_lock_enabled", True)
         ):
-            lock_decision = self._profit_lock_manager.evaluate(
-                tenant_id=tenant_id,
-                broker_account_id=broker_account_id,
-                total_pnl=realized_pnl,
-                target=target,
-                giveback_pct=float(getattr(settings, "profit_lock_giveback_pct", 0.1)),
-                signal_valid=signal_valid,
-                require_signal=bool(getattr(settings, "profit_lock_require_signal", True)),
-                exit_cooldown_seconds=float(
-                    getattr(settings, "profit_lock_exit_cooldown_seconds", 30.0)
-                ),
-            )
+            try:
+                lock_decision = self._profit_lock_manager.evaluate(
+                    tenant_id=tenant_id,
+                    broker_account_id=broker_account_id,
+                    total_pnl=realized_pnl,
+                    target=target,
+                    giveback_pct=float(getattr(settings, "profit_lock_giveback_pct", 0.1)),
+                    signal_valid=signal_valid,
+                    require_signal=bool(getattr(settings, "profit_lock_require_signal", True)),
+                    exit_cooldown_seconds=float(
+                        getattr(settings, "profit_lock_exit_cooldown_seconds", 30.0)
+                    ),
+                    record_exit_attempt=False,
+                )
+            except Exception as exc:
+                logger.error("Profit lock unavailable (%s)", type(exc).__name__)
+                return ProfitDecision(False, "profit_lock_unavailable")
             if getattr(lock_decision, "exit_reason", None) == "unverified_profit_lock_peak":
                 return ProfitDecision(allowed=False, reason="unverified_profit_lock_peak")
             lock_active = lock_decision.lock_active
             lock_floor = lock_decision.lock_floor
         else:
-            lock_active = realized_pnl >= target
+            lock_active = amount_at_least(realized_pnl, target)
 
         if lock_active:
             # §87: Distinguish between "lock just triggered" vs "lock is active
@@ -120,7 +135,7 @@ class ProfitEngine:
                 self._profit_lock_manager is not None
                 and getattr(settings, "profit_lock_enabled", True)
             ) else None
-            if peak_val is not None and realized_pnl < float(target):
+            if peak_val is not None and not amount_at_least(realized_pnl, float(target)):
                 # Lock is active from a historical peak, not the current value.
                 reason = (
                     f"profit_lock_active: peak_pnl={peak_val:.2f} lock_floor={lock_floor_val:.2f} "
