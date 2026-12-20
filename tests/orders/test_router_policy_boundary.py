@@ -16,29 +16,34 @@ from app.brokers.base import (
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.dashboard_bus import dashboard_bus
 from app.orders.interceptors import OrderInterceptor
+from app.orders.order_outbox import InMemoryOrderSubmissionOutbox
 from app.orders.router import OrderRouter
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "qty, product, expected",
+    "qty, product, wrong_mode, expected",
     [
-        (0, ProductType.INTRADAY, "exit_order_missing_position_evidence"),
-        (-1, ProductType.CARRY_FORWARD, "exit_order_missing_position_evidence"),
-        (1, ProductType.INTRADAY, "exit_order_not_reducing_current_position"),
-        (-1, ProductType.INTRADAY, "ok"),
+        (0, ProductType.INTRADAY, False, "exit_order_missing_position_evidence"),
+        (-1, ProductType.CARRY_FORWARD, False, "exit_order_missing_position_evidence"),
+        (1, ProductType.INTRADAY, False, "exit_order_not_reducing_current_position"),
+        (-1, ProductType.INTRADAY, False, "ok"),
+        (-1, ProductType.INTRADAY, True, "exit_order_missing_position_evidence"),
     ],
 )
-async def test_shadow_exit_requiring_position_evidence_checks_each_route(
-    monkeypatch, qty, product, expected
+@pytest.mark.parametrize("explicit_evidence", [True, False])
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+async def test_exit_checks_position_evidence_on_each_route(
+    monkeypatch, qty, product, wrong_mode, expected, explicit_evidence, mode
 ):
-    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    monkeypatch.setenv("TRADE_MODE", mode)
     symbol = "NIFTY08DEC2625700CE"
     monkeypatch.setattr(
         dashboard_bus, "resolve_instrument_meta", lambda **_: {"lot_size": 65}
     )
     runner = MagicMock()
     runner.is_running = True
+    runner.runtime_mode = mode
     runner.place_order = AsyncMock(
         return_value=OrderResponse("shadow-order", "FILLED", "ok", 65, 100.0)
     )
@@ -46,12 +51,15 @@ async def test_shadow_exit_requiring_position_evidence_checks_each_route(
     hub.get_runner.return_value = runner
     state_store = MagicMock()
     state_store.get_balance.return_value = None
-    state_store.get_positions.return_value = (
-        [Position(symbol, qty * 65, 100.0, product)] if qty else []
-    )
+    position = Position(symbol, qty * 65, 100.0, product)
+    if wrong_mode:
+        position.execution_mode = "SHADOW" if mode == "LIVE" else "LIVE"
+        position.virtual = position.execution_mode == "SHADOW"
+    state_store.get_positions.return_value = [position] if qty else []
     router = OrderRouter(
         hub=hub, capital_engine=None, risk_engine=None, profit_engine=None,
         state_store=state_store, interceptors=(),
+        submission_outbox=InMemoryOrderSubmissionOutbox(),
     )
     _, response = await router.submit_order(
         tenant_id=TenantId("tenant-1"),
@@ -65,7 +73,7 @@ async def test_shadow_exit_requiring_position_evidence_checks_each_route(
             product_type=ProductType.INTRADAY,
             time_in_force=TimeInForce.DAY,
             purpose=OrderPurpose.EXIT,
-            require_position_evidence=True,
+            require_position_evidence=explicit_evidence,
         ),
     )
 
@@ -1208,8 +1216,6 @@ async def test_live_lifecycle_register_failure_blocks_and_raises(monkeypatch):
         dashboard_bus.set_instrument_meta({
             "NIFTY17FEB2625750CE": {"lot_size": 1, "label": "NIFTY_ATM_CE"}
         })
-
-        from app.orders.order_outbox import InMemoryOrderSubmissionOutbox
 
         router = OrderRouter(
             hub=hub,

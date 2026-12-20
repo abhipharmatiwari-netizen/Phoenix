@@ -1,6 +1,8 @@
 import importlib
 import types
 
+import pytest
+
 from app.tenants.models import BrokerAccountModel
 
 MODULE_PATH = "app.brokers.factory"
@@ -40,6 +42,15 @@ def test_factory_shadow_mode_never_touches_angel_paths(monkeypatch):
 
     client = mod.create_broker_client(_account(broker_type="angel"), "SHADOW")
     assert type(client).__name__ == "ShadowBrokerClient"
+
+
+@pytest.mark.parametrize("runner_mode", ["LIVE", "PAPER", "UNKNOWN"])
+def test_shadow_process_rejects_non_shadow_adapter_before_secret_lookup(monkeypatch, runner_mode):
+    mod = importlib.import_module(MODULE_PATH)
+    monkeypatch.setenv("TRADE_MODE", " shadow ")
+    monkeypatch.setattr(mod, "resolve_angel_secrets", lambda *_: pytest.fail("broker lookup"))
+    with pytest.raises(ValueError, match="SHADOW"):
+        mod.create_broker_client(_account(), runner_mode)
 
 
 def test_factory_live_mode_angel_uses_secrets_and_angel_client(monkeypatch):

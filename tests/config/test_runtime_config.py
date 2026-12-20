@@ -19,6 +19,7 @@ def test_runtime_settings_passthrough_for_non_settings_base():
 
 
 def test_runtime_settings_applies_overrides(monkeypatch):
+    monkeypatch.setenv("TRADE_MODE", "PAPER")
     monkeypatch.setenv("PROFIT_SWEEP_STRATEGY", "SIMPLE")
     monkeypatch.setenv("PROFIT_DAILY_TARGET", "2000")
     _reset_settings_cache()

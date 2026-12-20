@@ -324,6 +324,18 @@ def load_stability_feature_flags(
         or "PAPER"
     ).strip().upper()
 
+    # Apply the LIVE margin default to virtual orders too. An explicit
+    # diagnostic "shadow" margin policy stays report-only in either mode.
+    enforce_margin = _trade_mode in {"LIVE", "SHADOW"} and capital_margin_check_mode == "off"
+    if enforce_margin:
+        capital_margin_check_mode = "enforce"
+
+    # The active-order list drops terminal rows. A virtual order that fills
+    # or cancels after acknowledgement needs the same complete book as LIVE.
+    if _trade_mode == "SHADOW":
+        order_snapshot_preserve_terminal = True
+        order_lifecycle_use_broker_snapshot = True
+
     if _trade_mode == "LIVE":
         global _LIVE_POLICY_GATE_LOGGED
         _live_overrides: dict[str, Any] = {}
@@ -340,8 +352,7 @@ def load_stability_feature_flags(
         if not option_atm_refresh_reconcile_open_legs:
             option_atm_refresh_reconcile_open_legs = True
             _live_overrides["OPTION_ATM_REFRESH_RECONCILE_OPEN_LEGS"] = True
-        if capital_margin_check_mode == "off":
-            capital_margin_check_mode = "enforce"
+        if enforce_margin:
             _live_overrides["CAPITAL_MARGIN_CHECK_MODE"] = "enforce"
         if angel_postback_auth_mode == "legacy":
             angel_postback_auth_mode = "direct_broker"

@@ -105,6 +105,8 @@ class ProfitEngine:
                     getattr(settings, "profit_lock_exit_cooldown_seconds", 30.0)
                 ),
             )
+            if getattr(lock_decision, "exit_reason", None) == "unverified_profit_lock_peak":
+                return ProfitDecision(allowed=False, reason="unverified_profit_lock_peak")
             lock_active = lock_decision.lock_active
             lock_floor = lock_decision.lock_floor
         else:

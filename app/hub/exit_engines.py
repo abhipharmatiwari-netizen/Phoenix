@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from app.config.settings import Settings
 from app.core.clock import IClock, SystemClock
 from app.core.dashboard_bus import dashboard_bus
+from app.core.execution_mode import mixed_shadow, process_trade_mode
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.lot_size import lot_size_for_symbol_optional
 from app.core.logging_utils import log_event
@@ -24,6 +25,7 @@ from app.data.state_store import StateStore
 from app.pnl.pnl_engine import PnLEngine
 from app.pnl.profit_engine import ProfitEngine as SweepProfitEngine
 from app.pnl.profit_lock import ProfitLockManager
+from app.pnl.shadow_protection import ShadowPositionTrailingBackend
 from app.pnl.position_trailing_lock import (
     PositionTrailingLockDecision,
     PositionTrailingLockInflightBackend,
@@ -32,6 +34,9 @@ from app.pnl.position_trailing_lock import (
     _NoopPositionTrailingLockInflightBackend,
 )
 from app.orders.router import OrderRouter
+from app.orders.order_state import (
+    OrderLifecycleState, TERMINAL_NON_FILL_STATES, classify_broker_status,
+)
 from app.orders.position_ownership import (
     ContractKey,
     UNKNOWN_OWNER,
@@ -67,6 +72,13 @@ def _position_value(pos: object, key: str, default: object = None) -> object:
     if isinstance(pos, dict):
         return pos.get(key, default)
     return getattr(pos, key, default)
+
+
+def _shadow_entry_time(pos: object) -> Optional[str]:
+    # Real broker first-seen times change across restarts.
+    if _position_value(pos, "virtual") is True:
+        return str(_position_value(pos, "entry_ts") or "") or None
+    return None
 
 
 def _position_symbol_token(pos: Position) -> Optional[str]:
@@ -563,6 +575,8 @@ class ProfitSweepEngine:
             if runner is None or not getattr(runner, "is_running", False):
                 continue
 
+            if mixed_shadow(runner.runtime_mode):
+                continue
             tenant_id = runner.tenant_id
             broker_account_id = runner.broker_account_id
             key = (tenant_id, broker_account_id)
@@ -768,6 +782,8 @@ class ProfitSweepEngine:
             if runner is None or not getattr(runner, "is_running", False):
                 continue
 
+            if mixed_shadow(runner.runtime_mode):
+                continue
             tenant_id = runner.tenant_id
             broker_account_id = runner.broker_account_id
             is_paper = str(runner.runtime_mode).upper() == "PAPER"
@@ -917,24 +933,28 @@ class ProfitSweepEngine:
                 continue
 
             # Exit all positions
-            await self._exit_all_positions(
+            exited_count = await self._exit_all_positions(
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
                 strategy_id=strategy_id,
                 positions=positions,
                 reason=exit_tag,
             )
+            if exited_count == 0:
+                continue
 
-            # Record sweep in persistent state
+            # Reserve the attempt on an ambiguous outcome to avoid blind retries.
             await self._record_sweep_execution(
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
             )
+            if exited_count is None:
+                continue
 
             log_event(
                 logger,
                 event_type="PROFIT_SWEEP_SIMPLE_EXECUTED",
-                message="SIMPLE: profit sweep completed",
+                message="SIMPLE profit sweep exit submitted",
                 level=logging.INFO,
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
@@ -990,6 +1010,8 @@ class ProfitSweepEngine:
             
             tenant_id = runner.tenant_id
             broker_account_id = runner.broker_account_id
+            if mixed_shadow(runner.runtime_mode):
+                continue
             strategy_id = StrategyId("profit_sweep_multiple")
             str(runner.runtime_mode).upper() == "PAPER"
             
@@ -1070,6 +1092,8 @@ class ProfitSweepEngine:
                 positions=positions,
                 reason="MULTIPLE_PROFIT_SWEEP",
             )
+            if exited_count == 0:
+                continue
             
             # Record sweep in persistent state
             await self._record_sweep_execution(
@@ -1077,6 +1101,8 @@ class ProfitSweepEngine:
                 broker_account_id=broker_account_id,
             )
             
+            if exited_count is None:
+                continue
             # Get updated status
             updated_status = await self._get_sweep_status(
                 tenant_id=tenant_id,
@@ -1087,7 +1113,7 @@ class ProfitSweepEngine:
             log_event(
                 logger,
                 event_type="PROFIT_SWEEP_MULTIPLE_EXECUTED",
-                message="MULTIPLE: profit sweep completed",
+                message="MULTIPLE profit sweep exit submitted",
                 level=logging.INFO,
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
@@ -1108,9 +1134,10 @@ class ProfitSweepEngine:
         strategy_id: StrategyId,
         positions: List[Position],
         reason: str,
-    ) -> int:
+    ) -> Optional[int]:
         """
-        Helper to exit all positions. Returns count of successful exits.
+        Count accepted submissions. Return None if dispatch is uncertain and
+        the attempt must remain reserved until reconciliation.
 
         M3: Checks DegradedScopeManager exit restriction before each exit.
         Only operator-reviewed or break-glass actions may proceed when restricted.
@@ -1118,6 +1145,7 @@ class ProfitSweepEngine:
         from app.core.degraded_scope_manager import degraded_scope_manager
 
         exited_count = 0
+        uncertain = False
         is_break_glass = "break_glass" in str(reason).lower()
 
         for pos in positions:
@@ -1167,6 +1195,28 @@ class ProfitSweepEngine:
                     strategy_id=strategy_id,
                     order_req=exit_plan.order_req,
                 )
+                state = classify_broker_status(getattr(resp, "status", None))
+                filled = getattr(resp, "filled_quantity", 0)
+                # A transport failure can occur after broker acceptance. Only
+                # an explicit refusal or terminal cancellation releases the attempt.
+                if (
+                    state in TERMINAL_NON_FILL_STATES
+                    and state != OrderLifecycleState.FAILED and not filled
+                ):
+                    log_event(
+                        logger, event_type="PROFIT_SWEEP_EXIT_NOT_ACCEPTED",
+                        message="Profit sweep exit was not accepted",
+                        level=logging.WARNING, tenant_id=tenant_id,
+                        broker_account_id=broker_account_id, strategy_id=strategy_id,
+                        symbol=exit_plan.position_symbol, status=state.value,
+                    )
+                    continue
+                if state in {
+                    OrderLifecycleState.UNKNOWN, OrderLifecycleState.TIMEOUT, OrderLifecycleState.FAILED,
+                    OrderLifecycleState.RECOVERY_PENDING, OrderLifecycleState.RECONCILING,
+                } and not filled:
+                    uncertain = True
+                    continue
                 exited_count += 1
                 
                 log_event(
@@ -1187,6 +1237,7 @@ class ProfitSweepEngine:
                     reason=reason,
                 )
             except Exception as exc:
+                uncertain = True
                 log_event(
                     logger,
                     event_type="PROFIT_SWEEP_EXIT_ERROR",
@@ -1205,6 +1256,9 @@ class ProfitSweepEngine:
                 )
                 continue
         
+        if uncertain:
+            logger.warning("Profit sweep outcome uncertain. Reconcile before resubmitting.")
+            return None
         return exited_count
 
 
@@ -2019,11 +2073,8 @@ class PositionTrailingLockEngine:
         Tuple[str, str, str],
         datetime,
     ] = field(default_factory=dict, init=False, repr=False)
-    # Issue #251: durable backend for inflight markers. When wired (LIVE),
-    # markers persist to Postgres so a restart does NOT drop the duplicate-
-    # fill guard between submit_order and broker terminal confirmation.
-    # Default Noop = pre-#251 in-memory-only behaviour (acceptable for
-    # PAPER/SHADOW because no real broker order is at stake).
+    # Issue #251. LIVE uses Postgres and SHADOW uses virtual state files.
+    # PAPER and isolated fixtures can use the in-memory guard alone.
     inflight_backend: PositionTrailingLockInflightBackend = field(
         default_factory=_NoopPositionTrailingLockInflightBackend,
     )
@@ -2090,6 +2141,9 @@ class PositionTrailingLockEngine:
         default_factory=threading.RLock, init=False, repr=False
     )
 
+    def _requires_inflight_storage(self) -> bool:
+        return self._is_live_mode() or isinstance(self.inflight_backend, ShadowPositionTrailingBackend)
+
     @staticmethod
     def _is_live_mode() -> bool:
         """Return True iff the process is running in LIVE TRADE_MODE.
@@ -2097,11 +2151,7 @@ class PositionTrailingLockEngine:
         Centralised so every fail-closed gate sees the same answer in the
         same evaluation cycle, and so tests can monkeypatch the env var.
         """
-        import os
-        return (
-            str(os.getenv("TRADE_MODE", "PAPER") or "PAPER").strip().upper()
-            == "LIVE"
-        )
+        return process_trade_mode() == "LIVE"
 
     @staticmethod
     def _terminal_nonfill_fuse_key(
@@ -2418,77 +2468,38 @@ class PositionTrailingLockEngine:
             getattr(self.settings, "position_trailing_lock_tick_enabled", False)
         )
 
-    def _resolve_kill_switch_manager(self) -> Any:
-        """Resolve the current durable kill-switch manager via the provider.
-
-        Returns None when no provider is wired (tests that do not exercise
-        the gate) or when the provider raises / returns None. Callers must
-        treat None as "kill switch state unknown — fall through" (fail OPEN).
-        """
-        if self.kill_switch_manager_provider is None:
-            return None
-        try:
-            return self.kill_switch_manager_provider()
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning(
-                "PositionTrailingLockEngine: kill_switch_manager_provider "
-                "raised (non-fatal): %s",
-                exc,
-            )
-            return None
-
     def _is_kill_switch_tripped_for_scope(
         self, *, tenant_id: Any, broker_account_id: Any
     ) -> bool:
-        """Return True if the durable kill switch is tripped for this scope.
+        """Suppress trailing exits on a trip or an unverifiable safety check.
 
-        Checks GLOBAL → TENANT → ACCOUNT hierarchy via
-        ``KillSwitchManager.is_tripped_for_scope``.
-
-        Failure mode (Codex P2 round 2 review):
-
-        - **LIVE**: a lookup failure means we cannot prove the kill switch
-          is INACTIVE; we MUST fail CLOSED (return True, skip exits). The
-          ``GlobalKillSwitchInterceptor`` is NOT a backstop here because
-          it explicitly bypasses exit orders by design. If we returned
-          False on lookup failure, trailing-lock could submit exits
-          against the very stale state this gate is supposed to suppress.
-        - **non-LIVE** (PAPER/SHADOW/dev): keep the historical fail-OPEN
-          behaviour so unrelated infrastructure issues do not block dev
-          loops. The risk is bounded — no real broker order is placed.
-        - **No manager wired** (provider=None): same fail-OPEN. This is
-          the test-fixture case where the engine is exercised without
-          hub-runtime wiring.
+        HubRuntime supplies a provider so the post-startup manager is always
+        consulted. The router's global kill-switch interceptor bypasses exits.
         """
-        ksm = self._resolve_kill_switch_manager()
-        if ksm is None:
+        if self.kill_switch_manager_provider is None:
+            # Standalone fixtures omit this integration.
             return False
         try:
-            return bool(
-                ksm.is_tripped_for_scope(
-                    tenant_id=str(tenant_id) if tenant_id else None,
-                    account_id=str(broker_account_id) if broker_account_id else None,
-                )
+            manager = self.kill_switch_manager_provider()
+            if manager is None:
+                raise RuntimeError("kill switch manager unavailable")
+            tripped = manager.is_tripped_for_scope(
+                tenant_id=str(tenant_id) if tenant_id else None,
+                account_id=str(broker_account_id) if broker_account_id else None,
             )
-        except Exception as exc:  # pragma: no cover - defensive, logged below
-            import os
-            trade_mode = str(
-                os.getenv("TRADE_MODE", "PAPER") or "PAPER"
-            ).strip().upper()
-            if trade_mode == "LIVE":
-                logger.error(
-                    "PositionTrailingLockEngine: kill_switch lookup failed "
-                    "in LIVE — failing CLOSED (skipping exit submission to "
-                    "avoid running against stale state): %s",
-                    exc,
-                )
-                return True
-            logger.warning(
-                "PositionTrailingLockEngine: kill_switch lookup failed "
-                "(non-fatal in non-LIVE): %s",
-                exc,
+            if not isinstance(tripped, bool):
+                raise ValueError("kill switch state unavailable")
+            return tripped
+        except Exception as exc:
+            mode = process_trade_mode()
+            suppress = mode in {"LIVE", "SHADOW"}
+            logger.log(
+                logging.ERROR if suppress else logging.WARNING,
+                "PositionTrailingLockEngine kill switch lookup failed "
+                "mode=%s suppress_exit=%s error_type=%s",
+                mode, suppress, type(exc).__name__,
             )
-            return False
+            return suppress
 
     def _maybe_log_suppression_skip(
         self, *, tenant_id: Any, broker_account_id: Any
@@ -2504,8 +2515,8 @@ class PositionTrailingLockEngine:
             logger,
             event_type="POSITION_TRAILING_LOCK_SKIPPED_KILL_SWITCH",
             message=(
-                "Trailing-lock evaluation skipped: durable kill switch tripped "
-                "for scope (issue #219)."
+                "Trailing-lock evaluation skipped because the kill switch "
+                "is tripped or its state is unavailable for this scope."
             ),
             level=logging.WARNING,
             tenant_id=tenant_id,
@@ -2967,8 +2978,20 @@ class PositionTrailingLockEngine:
                 hydrated_count=hydrated_count,
             )
 
+    def has_unresolved_protection(self, tenant_id: str, broker_account_id: str) -> bool:
+        """Check durable exit reservations and peaks without deleting evidence."""
+        scope = (str(tenant_id), str(broker_account_id))
+        if self.inflight_disabled or any(k[:2] == scope for k in self._inflight_markers.copy()):
+            return True
+        for marker in self.inflight_backend.load_all(raise_on_failure=True):
+            if (marker.tenant_id, marker.broker_account_id) == scope:
+                return True
+        return self.manager.has_unresolved_peak(*scope)
+
     def on_position_closed(self, ctx: Any) -> None:
         """Clear the previous position's peak on a matched full fill, including async fills."""
+        if mixed_shadow(getattr(ctx, "execution_mode", None)):
+            return
         key = (str(ctx.tenant_id), str(ctx.broker_account_id), ctx.symbol)
         with self._submission_guard_lock:
             marker = self._inflight_markers.get(key)
@@ -3002,15 +3025,17 @@ class PositionTrailingLockEngine:
         return scoped
 
     @staticmethod
-    def _compute_unrealized_pnl(pos: Any, symbol: str) -> Optional[float]:
+    def _compute_unrealized_pnl(
+        pos: Any, symbol: str, *, as_of: Optional[datetime] = None,
+    ) -> Optional[float]:
         """Compute live unrealized PnL using the LTP cache + position avg_price.
 
         Returns None if LTP is unavailable (skip evaluation rather than treat as 0).
         """
-        token = _position_symbol_token(pos)
-        ltp = dashboard_bus.get_last_price_for_instrument(symbol=symbol, token=token)
-        if ltp is None and symbol:
-            ltp = dashboard_bus.get_last_price(symbol)
+        ltp, _ = dashboard_bus.get_fresh_contract_price(
+            symbol=symbol, token=_position_symbol_token(pos),
+            as_of=as_of or datetime.now(timezone.utc),
+        )
         if ltp is None:
             return None
         return PositionTrailingLockEngine._compute_unrealized_pnl_from_price(pos, ltp)
@@ -3054,6 +3079,11 @@ class PositionTrailingLockEngine:
         symbol_norm = str(tick_symbol or "").strip().upper()
         token_norm = str(tick_token or "").strip()
 
+        # One matching field cannot override a conflicting contract identity.
+        if symbol_norm and pos_symbol_norm and symbol_norm != pos_symbol_norm:
+            return False
+        if token_norm and pos_token and token_norm != pos_token:
+            return False
         if token_norm and pos_token and token_norm == pos_token:
             return True
         if symbol_norm and pos_symbol_norm and symbol_norm == pos_symbol_norm:
@@ -3205,13 +3235,13 @@ class PositionTrailingLockEngine:
 
         if not self._inflight_hydrated:
             self._hydrate_inflight_markers_from_backend()
-        if self._is_live_mode() and not self._inflight_hydrated:
+        if self._requires_inflight_storage() and not self._inflight_hydrated:
             log_event(
                 logger,
                 event_type="POSITION_TRAILING_LOCK_TICK_SKIPPED_HYDRATE_PENDING",
                 message=(
                     "Tick-driven trailing-lock submission skipped: durable "
-                    "inflight marker hydrate has not succeeded yet in LIVE."
+                    "pending exit records could not be restored."
                 ),
                 level=logging.ERROR,
                 failed_attempts=self._inflight_hydrate_failed_attempts,
@@ -3265,6 +3295,8 @@ class PositionTrailingLockEngine:
         floor_inr: float,
         cooldown: float,
     ) -> None:
+        if mixed_shadow(getattr(runner, "runtime_mode", None)):
+            return
         tenant_id = getattr(runner, "tenant_id", None)
         broker_account_id = getattr(runner, "broker_account_id", None)
         if tenant_id is None or broker_account_id is None:
@@ -3326,6 +3358,7 @@ class PositionTrailingLockEngine:
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
                 symbol=symbol,
+                position_opened_at=_shadow_entry_time(pos),
                 current_unrealized_pnl=unrealized,
                 floor_inr=floor_inr,
                 giveback_pct=giveback_pct,
@@ -3468,7 +3501,7 @@ class PositionTrailingLockEngine:
         # qty==0 cleanup runs unconditionally while the new-exit
         # submission path remains fail-closed.
         hydrate_pending_block = (
-            self._is_live_mode() and not self._inflight_hydrated
+            self._requires_inflight_storage() and not self._inflight_hydrated
         )
         if hydrate_pending_block:
             log_event(
@@ -3478,7 +3511,7 @@ class PositionTrailingLockEngine:
                 ),
                 message=(
                     "Trailing-lock SUBMISSIONS skipped this cycle: durable "
-                    "inflight marker hydrate has not succeeded yet in LIVE. "
+                    "pending exit records could not be restored. "
                     "Submitting exits with an unknown durable-marker state "
                     "could place a duplicate exit for a position whose "
                     "persisted marker simply could not be loaded. "
@@ -3526,6 +3559,8 @@ class PositionTrailingLockEngine:
         cooldown: float,
         submissions_blocked: bool = False,
     ) -> None:
+        if mixed_shadow(getattr(runner, "runtime_mode", None)):
+            return
         # PR #261 round-5 review P2 (exit_engines.py:2760): when the
         # caller has determined that NEW trailing-lock submissions must
         # be fail-closed for this cycle (durable inflight hydrate has
@@ -3647,7 +3682,7 @@ class PositionTrailingLockEngine:
             pos = self._position_for_trailing(tenant_id, broker_account_id, pos)
             if pos is None:
                 continue
-            unrealized = self._compute_unrealized_pnl(pos, symbol)
+            unrealized = self._compute_unrealized_pnl(pos, symbol, as_of=self.clock.now_utc())
             if unrealized is None:
                 # No LTP yet — skip; will reattempt next cycle.
                 continue
@@ -3655,6 +3690,7 @@ class PositionTrailingLockEngine:
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
                 symbol=symbol,
+                position_opened_at=_shadow_entry_time(pos),
                 current_unrealized_pnl=unrealized,
                 floor_inr=floor_inr,
                 giveback_pct=giveback_pct,
@@ -4425,13 +4461,9 @@ class PositionTrailingLockEngine:
         #   wait for; clear the marker so the next eligible cycle can
         #   try again immediately.
         #
-        # PR #261 round-1 review P1: in LIVE, the pre-submit marker
-        # persistence MUST be fail-closed. If the UPSERT raises, abort
-        # the broker submission rather than silently placing the order
-        # without the durable guard. PAPER/SHADOW preserves the
-        # historical log-only behaviour since no real broker order is at
-        # stake.
-        _fail_closed_persist = self._is_live_mode()
+        # LIVE and the SHADOW file backend must first persist a marker
+        # so the duplicate-fill guard survives a restart.
+        _fail_closed_persist = self._requires_inflight_storage()
         # PR #261 round-2 review P2 (exit_engines.py:3047): capture the
         # expected exit side / quantity BEFORE the pre-submit marker
         # arming so the disappeared-symbol terminal-evidence fallback
@@ -4499,7 +4531,7 @@ class PositionTrailingLockEngine:
             if not reserved:
                 return
         except Exception as exc:
-            # Pre-submit marker persistence failed in LIVE. ``_set_inflight_marker``
+            # Pre-submit marker persistence failed. ``_set_inflight_marker``
             # has already logged the ERROR event and rolled back the in-memory
             # marker. Emit the higher-level skip event so operators see the
             # missed eval cycle in the trailing-lock log stream, then abort
@@ -4509,7 +4541,7 @@ class PositionTrailingLockEngine:
                 event_type="POSITION_TRAILING_LOCK_EXIT_SKIPPED",
                 message=(
                     "position trailing exit ABORTED: pre-submit inflight "
-                    "marker persistence failed in LIVE — failing closed "
+                    "marker persistence failed — failing closed "
                     "to preserve the duplicate-fill guard "
                     "(PR #261 round-1 review P1)."
                 ),

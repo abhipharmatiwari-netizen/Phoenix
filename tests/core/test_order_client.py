@@ -79,6 +79,21 @@ def test_place_order_slm_uses_zero_price_and_snapped_trigger(monkeypatch):
     assert response["data"]["orderid"] == "OID-1"
 
 
+def test_shadow_blocks_direct_real_order_writes_before_network(monkeypatch):
+    mod = importlib.import_module(MODULE_PATH)
+    client = mod.AngelOrderClient("test", "test")
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    monkeypatch.setattr(mod, "_make_angel_connection", lambda: pytest.fail("network access"))
+    monkeypatch.setattr(mod.rate_limiter, "acquire", lambda key: pytest.fail("rate limiter"))
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        client.place_order(
+            exchange="NFO", tradingsymbol="TEST", symboltoken="1",
+            transaction_type="BUY", quantity=1,
+        )
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        client.cancel_order("test-only")
+
+
 def test_order_client_preserves_optional_broker_account_id():
     mod = importlib.import_module(MODULE_PATH)
 

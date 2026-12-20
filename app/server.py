@@ -1733,6 +1733,12 @@ async def readyz() -> JSONResponse:
             payload["registered_runner_count"] = registered
             payload["running_runner_count"] = running
             payload["failed_runner_count"] = failed
+            mode_blocks = getattr(hub, "mode_transition_blocks", {})
+            if isinstance(mode_blocks, dict) and mode_blocks:
+                payload["ready"] = False
+                payload["reason"] = "mode_transition_pending"
+                payload["mode_transition_reasons"] = sorted(set(mode_blocks.values()))
+                return JSONResponse(status_code=503, content=payload)
             if _readiness_trade_mode() == "LIVE" and registered == 0:
                 payload["ready"] = False
                 payload["reason"] = "no_runners_registered"

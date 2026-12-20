@@ -27,9 +27,8 @@ Fix: a per-contract guard ``self._pending_exit_by_contract: Dict[str, float]``
 on ``Ema20Strategy``. Set when the exit is submitted; cleared on
 failure paths so retries can fire; left set on success so the next
 ``_exit_position`` call on the same label is suppressed for up to
-``EMA20_PENDING_EXIT_MAX_SECONDS`` (default 60s). Watchdog auto-clears
-the guard after the timeout so a stuck flag cannot permanently block
-exits.
+``EMA20_PENDING_EXIT_MAX_SECONDS`` (default 60s). After timeout LIVE and
+SHADOW require fresh position evidence before a retry.
 
 Critically, the guard is *strategy-level keyed by ``option_label``*,
 not a field on ``Ema20Position`` — because ``sync_position_from_risk_
@@ -40,6 +39,7 @@ in flight, and a per-position field would not survive that.
 from __future__ import annotations
 
 import importlib
+import pytest
 import time
 import types
 from datetime import datetime, timezone
@@ -278,14 +278,16 @@ def test_pending_exit_blocks_live_risk_sync_re_adoption(monkeypatch):
     assert "NATURALGAS22MAY26255CE" in strategy._pending_exit_by_contract
 
 
-def test_live_expired_guard_suppresses_retry_when_broker_state_unknown(monkeypatch):
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_expired_guard_suppresses_retry_when_broker_state_unknown(monkeypatch, mode):
     mod, strategy = _make_strategy(monkeypatch)
     _seed_short_position(mod, strategy)
     strategy.risk_manager = types.SimpleNamespace(
-        current_trade_mode="LIVE",
+        current_trade_mode=mode,
         open_positions={},
         _state_lock=None,
     )
+    monkeypatch.setattr(strategy, "_confirm_exit_position_state", lambda *args, **kw: None)
     calls: List[dict] = []
     _patch_bridge_success(monkeypatch, mod, calls)
 
@@ -298,9 +300,30 @@ def test_live_expired_guard_suppresses_retry_when_broker_state_unknown(monkeypat
     strategy._exit_position(reason="SL")
 
     assert len(calls) == 1, (
-        "LIVE retry must not submit a second exit when broker position state "
+        "A retry must not submit a second exit when broker position state "
         "is unavailable after the prior full-exit ACK"
     )
+
+
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_expired_guard_rejects_stale_readoption_until_confirmed_open(monkeypatch, mode):
+    mod, strategy = _make_strategy(monkeypatch)
+    _seed_short_position(mod, strategy)
+    strategy.risk_manager = types.SimpleNamespace(
+        current_trade_mode=mode, open_positions={"NG_ATM_CE_255": _risk_entry()},
+        _state_lock=None,
+    )
+    _patch_bridge_success(monkeypatch, mod, [])
+    strategy._exit_position(reason="SL")
+    strategy._pending_exit_by_contract["NATURALGAS22MAY26255CE"] = (
+        time.monotonic() - 2.0 * strategy._pending_exit_max_seconds
+    )
+    monkeypatch.setattr(strategy, "_confirm_exit_position_state", lambda *args, **kw: None)
+    assert not strategy.sync_position_from_risk_manager(source="tick")
+    assert strategy.position is None
+    monkeypatch.setattr(strategy, "_confirm_exit_position_state", lambda *args, **kw: True)
+    assert strategy.sync_position_from_risk_manager(source="tick")
+    assert strategy.position is not None
 
 
 def test_expired_guard_clears_local_position_when_broker_flat(monkeypatch):

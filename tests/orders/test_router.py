@@ -660,9 +660,11 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_live_entry_lots_are_capped_before_submission(monkeypatch):
+@pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
+@pytest.mark.parametrize("position_state", ["empty", "at_limit", "wrong_mode"])
+async def test_entry_lots_are_capped_before_submission(monkeypatch, mode, position_state):
     mod = importlib.import_module(MODULE_PATH)
-    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    monkeypatch.setenv("TRADE_MODE", mode)
     monkeypatch.setattr(
         mod,
         "_strategy_risk_limits",
@@ -714,6 +716,13 @@ async def test_live_entry_lots_are_capped_before_submission(monkeypatch):
             return Balance(available=1_000_000.0, utilized=0.0, total=1_000_000.0)
 
         def get_positions(self, _broker_account_id):
+            if position_state == "wrong_mode":
+                return [Position(
+                    "NIFTY17FEB2625750PE", -65, 100, ProductType.INTRADAY,
+                    virtual=mode == "LIVE",
+                )]
+            if position_state == "at_limit":
+                return [Position("NIFTY17FEB2625750PE", -65, 100, ProductType.INTRADAY)]
             return []
 
         def set_last_order_response(self, _broker_account_id, _response):
@@ -722,6 +731,7 @@ async def test_live_entry_lots_are_capped_before_submission(monkeypatch):
     from app.orders.order_outbox import InMemoryOrderSubmissionOutbox
 
     runner = _Runner()
+    runner.runtime_mode = mode
     router = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -750,6 +760,16 @@ async def test_live_entry_lots_are_capped_before_submission(monkeypatch):
         order_req=request,
     )
 
+    if position_state == "wrong_mode":
+        assert response.status == "REJECTED"
+        assert response.message == "position_execution_mode_conflict"
+        assert runner.last_order_req is None
+        return
+    if position_state == "at_limit":
+        assert response.status == "REJECTED"
+        assert response.message == "max_open_lots_exceeded"
+        assert runner.last_order_req is None
+        return
     assert response.status == "SUCCESS"
     assert runner.last_order_req is not None
     assert int(runner.last_order_req.quantity) == 65

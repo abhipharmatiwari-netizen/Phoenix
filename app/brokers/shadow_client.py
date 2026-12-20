@@ -14,8 +14,8 @@ import math
 import os
 import random
 import threading
-from datetime import datetime, timezone
-from pathlib import Path
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.brokers.base import (
@@ -25,11 +25,15 @@ from app.brokers.base import (
     OrderResponse,
     OrderSide,
     OrderStatus,
+    OrderType,
     Position,
     ProductType,
+    TimeInForce,
 )
 from app.brokers.positions_types import PositionsFetchResult, PositionsStatus
+from app.core.clock import IClock, SystemClock
 from app.core.dashboard_bus import dashboard_bus
+from app.core.execution_mode import shadow_state_dir
 from app.tenants.models import BrokerAccountModel
 
 logger = logging.getLogger(__name__)
@@ -39,7 +43,7 @@ def _parse_int_env(name: str, default: int, *, minimum: int = 0) -> int:
     raw = os.getenv(name, str(default))
     try:
         return max(minimum, int(float(raw)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return int(default)
 
 
@@ -63,26 +67,14 @@ def _clamp_probability(value: object, *, default: float = 0.0) -> float:
     return parsed
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+_IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def _coerce_utc(value: object) -> Optional[datetime]:
-    if isinstance(value, datetime):
-        ts = value
-    elif isinstance(value, str):
-        txt = value.strip()
-        if not txt:
-            return None
-        try:
-            ts = datetime.fromisoformat(txt.replace("Z", "+00:00"))
-        except Exception:
-            return None
-    else:
-        return None
-    if ts.tzinfo is None:
-        return ts.replace(tzinfo=timezone.utc)
-    return ts.astimezone(timezone.utc)
+@dataclass(frozen=True)
+class _Remainder:
+    due: datetime
+    token: Optional[str]
+    fee_per_unit: float
 
 
 def _safe_float(value: object) -> Optional[float]:
@@ -122,10 +114,12 @@ class ShadowBrokerClient(BrokerClient):
     - Persists virtual order/position state for restart warm start.
     """
 
-    def __init__(self, account: BrokerAccountModel) -> None:
+    def __init__(self, account: BrokerAccountModel, *, clock: Optional[IClock] = None) -> None:
         self._account = account
+        self._clock = clock or SystemClock()
         self._lock = threading.RLock()
         self._orders: dict[str, OrderStatus] = {}
+        self._remainders: dict[str, _Remainder] = {}
         self._order_sequence = 0
         self._positions: dict[str, Position] = {}
         self._orders_submitted = 0
@@ -135,7 +129,7 @@ class ShadowBrokerClient(BrokerClient):
         self._fills_full = 0
         self._gross_realized_pnl = 0.0
         self._fees_total = 0.0
-        self._started_at = _utc_now_iso()
+        self._started_at = self._clock.now_utc().isoformat()
 
         self._virtual_balance_base = _parse_float_env(
             "SHADOW_INITIAL_BALANCE", 1_00_00_000.0, minimum=0.0
@@ -155,6 +149,7 @@ class ShadowBrokerClient(BrokerClient):
             os.getenv("SHADOW_PARTIAL_FILL_PROB", "0.0"),
             default=0.0,
         )
+        self._partial_delay_ms = min(_parse_int_env("SHADOW_PARTIAL_FILL_DELAY_MS", 1000), 86_400_000)
         self._max_ltp_age_seconds = _parse_float_env(
             "SHADOW_MAX_LTP_AGE_SECONDS", 120.0, minimum=0.0
         )
@@ -165,22 +160,10 @@ class ShadowBrokerClient(BrokerClient):
             "SHADOW_FEE_PER_UNIT", 0.0, minimum=0.0
         )
 
-        seed_raw = str(os.getenv("SHADOW_RNG_SEED", "") or "").strip()
-        rng_seed: Optional[int] = None
-        if seed_raw:
-            try:
-                rng_seed = int(seed_raw)
-            except ValueError:
-                rng_seed = abs(hash(seed_raw))
-            rng_seed = (
-                int(rng_seed)
-                + abs(hash(str(self._account.broker_account_id)))
-            ) % (2**31 - 1)
-        self._rng = random.Random(rng_seed)
+        self._fill_seed = (os.getenv("SHADOW_RNG_SEED") or "").strip()
+        self._rng = random.Random()
 
-        root = Path(__file__).resolve().parents[2]
-        state_dir_default = root / "logs" / "shadow_state"
-        state_dir = Path(os.getenv("SHADOW_STATE_DIR", str(state_dir_default)))
+        state_dir = shadow_state_dir()
         account_key = str(self._account.broker_account_id or "default")
         safe_key = "".join(
             ch if (ch.isalnum() or ch in {"_", "-", "."}) else "_"
@@ -197,13 +180,15 @@ class ShadowBrokerClient(BrokerClient):
 
     async def get_balance(self) -> Balance:
         with self._lock:
+            self._advance_orders()
             net_realized = self._gross_realized_pnl - self._fees_total
             total = float(self._virtual_balance_base + net_realized)
         return Balance(available=total, utilized=0.0, total=total)
 
     async def get_positions(self) -> PositionsFetchResult:
         with self._lock:
-            positions = list(self._positions.values())
+            self._advance_orders()
+            positions = [replace(position) for position in self._positions.values()]
         return PositionsFetchResult(
             status=PositionsStatus.OK,
             positions=positions,
@@ -212,11 +197,12 @@ class ShadowBrokerClient(BrokerClient):
 
     async def get_orders(self) -> list[OrderStatus]:
         with self._lock:
+            self._advance_orders()
             rows = sorted(
                 self._orders.values(),
                 key=lambda row: (str(row.updated_at or ""), str(row.order_id or "")),
             )
-            return list(rows)
+            return [replace(row) for row in rows]
 
     async def place_order(self, request: OrderRequest) -> OrderResponse:
         with self._lock:
@@ -224,10 +210,14 @@ class ShadowBrokerClient(BrokerClient):
         if self._latency_ms > 0:
             await asyncio.sleep(self._latency_ms / 1000.0)
 
+        with self._lock:
+            self._advance_orders()
+            return self._place_virtual(request)
+
+    def _place_virtual(self, request: OrderRequest) -> OrderResponse:
         qty = _safe_int(request.quantity, minimum=0)
         if qty <= 0:
-            with self._lock:
-                self._orders_rejected += 1
+            self._orders_rejected += 1
             return OrderResponse(
                 broker_order_id="",
                 status="REJECTED",
@@ -243,10 +233,10 @@ class ShadowBrokerClient(BrokerClient):
                 },
             )
 
-        raw_ltp, ltp_source = self._resolve_reference_ltp(request=request)
+        now = self._clock.now_utc()
+        raw_ltp, ltp_source = self._resolve_reference_ltp(request.symbol, request.symbol_token, now)
         if raw_ltp is None or raw_ltp <= 0:
-            with self._lock:
-                self._orders_rejected += 1
+            self._orders_rejected += 1
             logger.warning(
                 "shadow_fill_rejected broker_account_id=%s symbol=%s reason=ltp_unavailable execution_mode=SHADOW broker_call_blocked=true",
                 self._account.broker_account_id,
@@ -271,24 +261,31 @@ class ShadowBrokerClient(BrokerClient):
         side_txt = str(request.side.value if hasattr(request.side, "value") else request.side).upper()
         side = OrderSide.BUY if side_txt == "BUY" else OrderSide.SELL
         fill_price, slippage = self._apply_slippage(ltp=raw_ltp, side=side)
+        broker_order_id = self._next_order_id()
         filled_qty = qty
         status = "FILLED"
-        if qty > 1 and self._partial_fill_prob > 0.0 and self._rng.random() < self._partial_fill_prob:
-            status = "PARTIALLY_FILLED"
-            filled_qty = max(1, qty // 2)
+        if (
+            qty > 1
+            and self._partial_fill_prob > 0.0
+            and self._partial_fill_draw(broker_order_id) < self._partial_fill_prob
+        ):
+            meta = dashboard_bus.resolve_instrument_meta(
+                symbol=request.symbol, token=request.symbol_token
+            ) or {}
+            lot = _safe_int(meta.get("lot_size"), minimum=1)
+            if qty >= 2 * lot and qty % lot == 0:
+                status = "PARTIALLY_FILLED"
+                filled_qty = (qty // lot // 2) * lot
 
-        broker_order_id = self._next_order_id()
-        now_iso = _utc_now_iso()
-        gross_realized_delta = 0.0
+        now_iso = now.isoformat()
         fees = float(self._fee_per_order + (self._fee_per_unit * filled_qty))
-        if filled_qty > 0:
-            gross_realized_delta = self._apply_fill_to_positions(
-                symbol=request.symbol,
-                product_type=request.product_type,
-                side=side,
-                qty=filled_qty,
-                fill_price=fill_price,
-            )
+        gross_realized_delta = self._apply_fill_to_positions(
+            symbol=request.symbol,
+            product_type=request.product_type,
+            side=side,
+            qty=filled_qty,
+            fill_price=fill_price,
+        )
 
         order_status = OrderStatus(
             order_id=broker_order_id,
@@ -304,19 +301,24 @@ class ShadowBrokerClient(BrokerClient):
             exchange=request.exchange or "SHADOW",
             variety="VIRTUAL",
             updated_at=now_iso,
+            fees=fees,
             execution_mode="SHADOW",
             virtual=True,
         )
-        with self._lock:
-            self._orders[broker_order_id] = order_status
-            self._gross_realized_pnl += gross_realized_delta
-            self._fees_total += fees
-            if status == "FILLED":
-                self._orders_filled += 1
-                self._fills_full += 1
-            elif status == "PARTIALLY_FILLED":
-                self._orders_filled += 1
-                self._fills_partial += 1
+        self._orders[broker_order_id] = order_status
+        self._gross_realized_pnl += gross_realized_delta
+        self._fees_total += fees
+        self._orders_filled += 1
+        if status == "FILLED":
+            self._fills_full += 1
+        else:
+            self._fills_partial += 1
+            if request.order_type == OrderType.MARKET and request.time_in_force == TimeInForce.DAY:
+                self._remainders[broker_order_id] = _Remainder(
+                    now + timedelta(milliseconds=self._partial_delay_ms),
+                    request.symbol_token,
+                    self._fee_per_unit,
+                )
         self._persist_state()
 
         details = {
@@ -366,45 +368,77 @@ class ShadowBrokerClient(BrokerClient):
         symbol: str | None = None,
         variety: str | None = None,
     ) -> OrderResponse:
-        _ = (symbol, variety)
         oid = str(broker_order_id or "").strip()
-        if not oid:
-            return OrderResponse(
-                broker_order_id="",
-                status="REJECTED",
-                message="shadow_cancel_missing_order_id",
-                filled_quantity=0,
-                average_price=None,
-                execution_mode="SHADOW",
-                virtual=True,
-                details={
-                    "execution_mode": "SHADOW",
-                    "broker_call_blocked": True,
-                    "reason": "missing_order_id",
-                },
-            )
         with self._lock:
             row = self._orders.get(oid)
-            if row is not None:
-                row.status = "CANCELLED"
-                row.updated_at = _utc_now_iso()
-                row.execution_mode = "SHADOW"
-                row.virtual = True
-                self._orders[oid] = row
-        self._persist_state()
-        return OrderResponse(
-            broker_order_id=oid,
-            status="CANCELLED",
-            message="shadow_virtual_cancel",
-            filled_quantity=0,
-            average_price=None,
-            execution_mode="SHADOW",
-            virtual=True,
-            details={
-                "execution_mode": "SHADOW",
-                "broker_call_blocked": True,
-            },
-        )
+            reason = None
+            if row is None:
+                reason = "unknown_order_id" if oid else "missing_order_id"
+            elif symbol and symbol.strip() != row.symbol:
+                reason = "symbol_mismatch"
+            else:
+                # A due execution takes precedence over a late cancel.
+                self._advance_orders()
+                if row.status in {"PARTIALLY_FILLED", "OPEN"}:
+                    self._remainders.pop(oid, None)
+                    row.status = "CANCELLED"
+                    row.updated_at = self._clock.now_utc().isoformat()
+                    self._persist_state()
+                elif row.status != "CANCELLED":
+                    reason = "already_terminal"
+
+            details = {"execution_mode": "SHADOW", "broker_call_blocked": True}
+            if reason:
+                return OrderResponse(
+                    broker_order_id=oid, status="REJECTED", message=f"shadow_cancel_{reason}",
+                    execution_mode="SHADOW", virtual=True, details={**details, "reason": reason},
+                )
+            return OrderResponse(
+                broker_order_id=oid, status="CANCELLED", message="shadow_virtual_cancel",
+                filled_quantity=row.filled_quantity, average_price=row.average_price,
+                requested_quantity=row.quantity, execution_mode="SHADOW", virtual=True,
+                details={**details, "fees": row.fees},
+            )
+
+    def _advance_orders(self) -> None:
+        """Resolve due DAY market orders on broker activity, under the account lock."""
+        if not self._remainders:
+            return
+        now = self._clock.now_utc()
+        changed = False
+        for oid, pending in list(self._remainders.items()):
+            row = self._orders[oid]
+            placed = datetime.fromisoformat(row.updated_at)
+            if now.astimezone(_IST).date() > placed.astimezone(_IST).date():
+                row.status = "EXPIRED"
+            elif now >= pending.due:
+                ltp, _ = self._resolve_reference_ltp(row.symbol, pending.token, now)
+                if ltp is None:
+                    continue
+                side = OrderSide(row.side)
+                price, _ = self._apply_slippage(ltp=ltp, side=side)
+                remaining = row.quantity - row.filled_quantity
+                self._gross_realized_pnl += self._apply_fill_to_positions(
+                    symbol=row.symbol, product_type=ProductType(row.product_type),
+                    side=side, qty=remaining, fill_price=price,
+                )
+                row.average_price = (
+                    row.average_price * row.filled_quantity + price * remaining
+                ) / row.quantity
+                row.price = price
+                row.filled_quantity = row.quantity
+                row.status = "FILLED"
+                charge = pending.fee_per_unit * remaining
+                row.fees += charge
+                self._fees_total += charge
+                self._fills_full += 1
+            else:
+                continue
+            row.updated_at = now.isoformat()
+            del self._remainders[oid]
+            changed = True
+        if changed:
+            self._persist_state()
 
     def shadow_metrics_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -429,46 +463,28 @@ class ShadowBrokerClient(BrokerClient):
     def shadow_summary(self) -> dict[str, Any]:
         return self.shadow_metrics_snapshot()
 
+    def _partial_fill_draw(self, broker_order_id: str) -> float:
+        if not self._fill_seed:
+            return self._rng.random()
+        # The virtual order ID includes the account and persisted sequence.
+        # A string seed is stable across interpreter restarts, unlike hash().
+        key = json.dumps([self._fill_seed, str(self._account.tenant_id), broker_order_id])
+        return random.Random(key).random()
+
     def _next_order_id(self) -> str:
-        with self._lock:
-            self._order_sequence += 1
-            seq = self._order_sequence
-        return f"SHADOW-{self._account.broker_account_id}-{seq:08d}"
+        self._order_sequence += 1
+        return f"SHADOW-{self._account.broker_account_id}-{self._order_sequence:08d}"
 
-    def _resolve_reference_ltp(self, *, request: OrderRequest) -> tuple[Optional[float], str]:
-        def _from_label(label: str) -> tuple[Optional[float], str]:
-            tick = dashboard_bus.get_last_tick(label)
-            if not tick:
-                return None, f"{label}:missing"
-            price = _safe_positive_float(tick.get("price"))
-            if price is None:
-                return None, f"{label}:invalid_price"
-            if self._max_ltp_age_seconds > 0:
-                ts = _coerce_utc(tick.get("ts"))
-                if ts is not None:
-                    age = (datetime.now(timezone.utc) - ts).total_seconds()
-                    if age > self._max_ltp_age_seconds:
-                        return None, f"{label}:stale"
-            return price, label
-
-        meta = dashboard_bus.resolve_instrument_meta(
-            symbol=request.symbol,
-            token=request.symbol_token,
+    def _resolve_reference_ltp(
+        self, symbol: str, token: Optional[str], now: datetime
+    ) -> tuple[Optional[float], str]:
+        # The requested limit/trigger is not evidence that a trade took place.
+        return dashboard_bus.get_fresh_contract_price(
+            symbol=symbol,
+            token=token,
+            as_of=now,
+            max_age_seconds=self._max_ltp_age_seconds,
         )
-        label = str(meta.get("label")) if meta and meta.get("label") else ""
-        if label:
-            ltp, source = _from_label(label)
-            if ltp is not None:
-                return ltp, source
-        ltp_symbol, symbol_source = _from_label(request.symbol)
-        if ltp_symbol is not None:
-            return ltp_symbol, symbol_source
-        fallback_price = _safe_positive_float(request.limit_price) or _safe_positive_float(
-            request.stop_price
-        )
-        if fallback_price is not None:
-            return fallback_price, "request_fallback"
-        return None, label or request.symbol
 
     def _apply_slippage(self, *, ltp: float, side: OrderSide) -> tuple[float, float]:
         bps_slippage = abs(float(ltp)) * (self._slippage_bps / 10000.0)
@@ -534,11 +550,42 @@ class ShadowBrokerClient(BrokerClient):
                     quantity=new_qty,
                     avg_price=float(new_avg),
                     product_type=product_type,
-                    entry_ts=_utc_now_iso(),
+                    # Scaling or reducing a holding keeps its original trailing
+                    # peak. Flat-to-open and direction changes start a new one.
+                    entry_ts=(
+                        current.entry_ts
+                        if current and current.entry_ts and current_qty * new_qty > 0
+                        else self._clock.now_utc().isoformat()
+                    ),
                     execution_mode="SHADOW",
                     virtual=True,
                 )
             return float(gross_realized)
+
+    def _restore_remainder(self, order: OrderStatus, raw: Any) -> None:
+        # Never invent a schedule for an older or incomplete snapshot.
+        if not isinstance(raw, dict):
+            return
+        try:
+            due = datetime.fromisoformat(raw["due"])
+            placed = datetime.fromisoformat(order.updated_at)
+            rate = _safe_float(raw["fee_per_unit"])
+            token = raw["token"]
+            if (
+                not due.tzinfo or not placed.tzinfo or due < placed
+                or rate is None or rate < 0
+                or (token is not None and not isinstance(token, str))
+                or order.execution_mode != "SHADOW" or not order.virtual
+                or order.status != "PARTIALLY_FILLED" or order.order_type != "MARKET"
+                or not 0 < order.filled_quantity < order.quantity or not order.average_price
+                or not order.symbol
+            ):
+                return
+            OrderSide(order.side)
+            ProductType(order.product_type)
+        except (KeyError, ValueError, TypeError):
+            return
+        self._remainders[order.order_id] = _Remainder(due, token, rate)
 
     def _load_state(self) -> None:
         path = self._state_path
@@ -555,6 +602,10 @@ class ShadowBrokerClient(BrokerClient):
             )
             return
 
+        if (not isinstance(payload, dict)
+                or payload.get("broker_account_id") != str(self._account.broker_account_id)
+                or payload.get("tenant_id", str(self._account.tenant_id)) != str(self._account.tenant_id)):
+            raise ValueError("SHADOW snapshot account mismatch")
         with self._lock:
             self._order_sequence = _safe_int(payload.get("order_sequence"), minimum=0)
 
@@ -580,10 +631,13 @@ class ShadowBrokerClient(BrokerClient):
                         price=_safe_positive_float(row.get("price")),
                         exchange=str(row.get("exchange") or "") or None,
                         variety=str(row.get("variety") or "") or None,
+                        fees=_safe_positive_float(row.get("fees")) or 0.0,
                         updated_at=str(row.get("updated_at") or "") or None,
                         execution_mode=str(row.get("execution_mode") or "SHADOW"),
-                        virtual=bool(row.get("virtual", True)),
+                        virtual=row.get("virtual", True) is True,
                     )
+                    if row.get("virtual") is True and row.get("execution_mode") == "SHADOW":
+                        self._restore_remainder(self._orders[oid], row.get("remainder"))
 
             raw_positions = payload.get("positions") if isinstance(payload, dict) else []
             self._positions.clear()
@@ -635,9 +689,10 @@ class ShadowBrokerClient(BrokerClient):
             path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
                 payload = {
-                    "version": 1,
+                    "version": 2,
+                    "tenant_id": str(self._account.tenant_id),
                     "broker_account_id": str(self._account.broker_account_id),
-                    "updated_at": _utc_now_iso(),
+                    "updated_at": self._clock.now_utc().isoformat(),
                     "order_sequence": self._order_sequence,
                     "orders": [
                         {
@@ -649,6 +704,12 @@ class ShadowBrokerClient(BrokerClient):
                             "product_type": row.product_type,
                             "quantity": row.quantity,
                             "filled_quantity": row.filled_quantity,
+                            "fees": row.fees,
+                            "remainder": {
+                                "due": pending.due.isoformat(),
+                                "token": pending.token,
+                                "fee_per_unit": pending.fee_per_unit,
+                            } if (pending := self._remainders.get(row.order_id)) else None,
                             "average_price": row.average_price,
                             "price": row.price,
                             "exchange": row.exchange,

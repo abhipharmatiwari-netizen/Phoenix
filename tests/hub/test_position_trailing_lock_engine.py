@@ -845,12 +845,11 @@ class _RaisingKillSwitchManager:
 
 
 @pytest.mark.asyncio
-async def test_engine_fails_closed_in_live_when_kill_switch_lookup_raises(monkeypatch):
-    """Codex P2 round 2 review: in LIVE mode, a KSM lookup failure means we
-    cannot prove the kill switch is INACTIVE. Trailing-lock MUST fail
-    CLOSED (skip exit submission) — the GlobalKillSwitchInterceptor is
-    NOT a backstop because it explicitly bypasses exit orders."""
-    monkeypatch.setenv("TRADE_MODE", "LIVE")
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+@pytest.mark.parametrize("fault", ["lookup", "provider", "missing", "unknown"])
+async def test_trailing_holds_exit_until_kill_switch_check_recovers(monkeypatch, mode, fault):
+    """A wired provider must confirm the switch is inactive before an exit."""
+    monkeypatch.setenv("TRADE_MODE", mode)
     state_store = StateStore()
     state_store.set_positions(
         "A1",
@@ -863,30 +862,40 @@ async def test_engine_fails_closed_in_live_when_kill_switch_lookup_raises(monkey
     )
     _seed_ltp("NG22MAY26255CE", 16.50)
 
+    available = True
+
+    def provider():
+        if available:
+            return _StubKillSwitchManager(tripped=False)
+        if fault == "provider":
+            raise RuntimeError("test manager retrieval failed")
+        if fault == "unknown":
+            return SimpleNamespace(is_tripped_for_scope=lambda **kwargs: None)
+        return None if fault == "missing" else _RaisingKillSwitchManager()
+
     router = _RecordingOrderRouter()
     engine = PositionTrailingLockEngine(
         settings=_mk_settings(),
         state_store=state_store,
         order_router=router,  # type: ignore[arg-type]
         manager=PositionTrailingLockManager(backend=_NoopPositionTrailingLockBackend()),
-        kill_switch_manager_provider=lambda: _RaisingKillSwitchManager(),
+        kill_switch_manager_provider=provider,
     )
 
-    # Cycle 1: peak builds (no exit yet, just observation).
     await engine.evaluate_runners([_runner("t-1", "A1")])
-    # Cycle 2: pullback past giveback — would normally route an exit.
+    available = False
     _seed_ltp("NG22MAY26255CE", 16.27)
     await engine.evaluate_runners([_runner("t-1", "A1")])
+    assert router.calls == []
 
-    assert router.calls == [], (
-        "trailing-lock must fail CLOSED in LIVE when KSM lookup raises "
-        "(Codex round-2 P2)"
-    )
+    available = True
+    await engine.evaluate_runners([_runner("t-1", "A1")])
+    assert len(router.calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_engine_fails_open_in_paper_when_kill_switch_lookup_raises(monkeypatch):
-    """In non-LIVE modes, preserve the historical fail-OPEN behaviour so
+    """In PAPER, preserve the historical fail-OPEN behaviour so
     KSM infrastructure flakiness does not block dev/paper loops. Risk is
     bounded — no real broker order is placed."""
     monkeypatch.setenv("TRADE_MODE", "PAPER")
@@ -915,7 +924,7 @@ async def test_engine_fails_open_in_paper_when_kill_switch_lookup_raises(monkeyp
     await engine.evaluate_runners([_runner("t-1", "A1")])
 
     assert len(router.calls) == 1, (
-        "trailing-lock must fail OPEN in non-LIVE when KSM lookup raises "
+        "trailing-lock must fail OPEN in PAPER when KSM lookup raises "
         "(preserves dev-loop behaviour)"
     )
 

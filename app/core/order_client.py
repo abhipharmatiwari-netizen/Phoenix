@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple
 
 from app.core.broker_network_identity import resolve_broker_network_identity
+from app.core.execution_mode import guard_broker_write
 from app.core.rate_limiter import rate_limiter
 
 logger = logging.getLogger("order_client")
@@ -414,6 +415,7 @@ class AngelOrderClient:
         """
         Basic placeOrder wrapper for options/futures.
         """
+        guard_broker_write()
         order_type = str(ordertype or "").upper()
         side = str(transaction_type or "").upper()
         normalized_price = _snap_price_to_tick(
@@ -848,6 +850,7 @@ class AngelOrderClient:
         variety: str = "NORMAL",
         symbol: Optional[str] = None,
     ) -> Dict[str, Any]:
+        guard_broker_write()
         if not order_id:
             raise ValueError("order_id is required")
         payload = {

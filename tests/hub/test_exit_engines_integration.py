@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.config.settings import Settings
 from app.core.identifiers import TenantId, BrokerAccountId
-from app.brokers.base import Position, ProductType
+from app.brokers.base import OrderResponse, Position, ProductType
 from app.data.state_store import StateStore
 from app.pnl.pnl_engine import PnLEngine
 from app.pnl.profit_engine import ProfitEngine as SweepProfitEngine
@@ -130,7 +130,7 @@ def profit_sweep_engine(
     
     # Mock methods that would be called during execution
     engine._is_excluded_exchange = MagicMock(return_value=False)
-    engine._exit_all_positions = AsyncMock(return_value=0)
+    engine._exit_all_positions = AsyncMock(return_value=1)
     
     return engine
 
@@ -164,6 +164,38 @@ def create_position(
 # ============================================================================
 # SIMPLE STRATEGY INTEGRATION TESTS
 # ============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["SIMPLE", "MULTIPLE"])
+@pytest.mark.parametrize("status,filled,reserve", [
+    ("REJECTED", 0, False), ("CANCELLED", 0, False), ("EXPIRED", 0, False),
+    ("OPEN", 0, True), ("FILLED", 1, True), ("CANCELLED", 1, True),
+    ("UNKNOWN", 0, True), ("TIMEOUT", 0, True), ("ERROR", 0, True), ("exception", 0, True),
+])
+async def test_profit_sweep_only_releases_definitive_nonfills(
+    profit_sweep_engine, mock_pnl_engine, mock_state_store, mock_runner, settings,
+    strategy, status, filled, reserve, caplog,
+):
+    engine = profit_sweep_engine
+    del engine._exit_all_positions  # Exercise the real exit loop for these cases.
+    settings.profit_sweep_strategy = strategy
+    mock_pnl_engine.get_current_realized_pnl.return_value = 2500
+    mock_pnl_engine.get_current_total_pnl.return_value = 2500
+    mock_state_store.get_positions.return_value = [create_position()]
+    if status == "exception":
+        engine.order_router.submit_order.side_effect = TimeoutError()
+    else:
+        response = OrderResponse("test-id", status, "test", filled_quantity=filled)
+        engine.order_router.submit_order.return_value = ("test-hub-id", response)
+    if strategy == "SIMPLE":
+        await engine.maybe_sweep_simple([mock_runner])
+    else:
+        await engine.maybe_sweep_multiple([mock_runner])
+    engine.order_router.submit_order.assert_awaited_once()
+    assert engine.sweep_state_manager.state_store.record_sweep.call_count == int(reserve)
+    if status in {"UNKNOWN", "TIMEOUT", "ERROR", "exception"}:
+        assert "outcome uncertain" in caplog.text
 
 
 class TestSimpleStrategyIntegration:

@@ -48,7 +48,16 @@ def test_pick_active_subscription_prefers_latest():
 
 
 @pytest.mark.anyio
-async def test_hub_initialize_builds_runner(monkeypatch):
+@pytest.mark.parametrize(
+    "process_mode,subscription_mode,expected",
+    [("PAPER", "PAPER", 1), ("SHADOW", "LIVE", 0),
+     ("SHADOW", "PAPER", 0), ("SHADOW", "SHADOW", 1)],
+)
+async def test_hub_initialize_builds_runner(monkeypatch, tmp_path, process_mode, subscription_mode, expected):
+    from app.brokers.shadow_client import ShadowBrokerClient
+
+    monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRADE_MODE", process_mode)
     tenant = TenantModel(tenant_id="t1", name="Tenant", email="t@example.com", status="active")
     account = BrokerAccountModel(
         broker_account_id="ba1",
@@ -62,7 +71,7 @@ async def test_hub_initialize_builds_runner(monkeypatch):
         subscription_id="sub1",
         tenant_id="t1",
         broker_account_id="ba1",
-        mode="PAPER",
+        mode=subscription_mode,
         start_at=datetime.now(timezone.utc) - timedelta(minutes=10),
         end_at=datetime.now(timezone.utc) + timedelta(minutes=10),
     )
@@ -71,14 +80,15 @@ async def test_hub_initialize_builds_runner(monkeypatch):
     monkeypatch.setattr(module, "get_all_active_tenants", lambda: [tenant])
     monkeypatch.setattr(module, "get_enabled_broker_accounts", lambda: [account])
     monkeypatch.setattr(module, "get_all_subscriptions", lambda: [subscription])
-    monkeypatch.setattr(module, "create_broker_client", lambda account, runtime_mode: SimpleNamespace())
+    monkeypatch.setattr(module, "create_broker_client", lambda account, runtime_mode:
+                        ShadowBrokerClient(account) if runtime_mode == "SHADOW" else SimpleNamespace())
     monkeypatch.setattr(module.Hub, "_control_plane_ready", AsyncMock(return_value=True))
 
     hub = Hub()
     await hub.initialize()
 
-    assert hub.runner_count == 1
-    assert hub.list_runner_ids() == ["ba1"]
+    assert hub.runner_count == expected
+    assert hub.list_runner_ids() == (["ba1"] if expected else [])
     assert hub.last_subscription_refresh is not None
 
 

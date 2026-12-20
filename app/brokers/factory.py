@@ -18,6 +18,7 @@ from app.brokers.base import BrokerClient
 from app.brokers.secret_loader import resolve_angel_secrets
 from app.brokers.shadow_client import ShadowBrokerClient
 from app.brokers.simulated_client import SimulatedBrokerClient
+from app.core.execution_mode import shadow_mode_conflict
 from app.tenants.models import BrokerAccountModel
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,9 @@ def create_broker_client(
     - Fallback to SimulatedBrokerClient for unknown broker_type.
     """
     broker_type = (account.broker_type or "").lower()
-    mode = runtime_mode.upper()
+    mode = runtime_mode.strip().upper()
+    if shadow_mode_conflict(mode):
+        raise ValueError("SHADOW process requires a SHADOW broker client")
 
     if mode == "SHADOW":
         logger.info(

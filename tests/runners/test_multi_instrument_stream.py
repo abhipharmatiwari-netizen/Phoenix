@@ -133,11 +133,23 @@ def test_position_trailing_lock_tick_submit_is_disabled_by_default():
             settings=SimpleNamespace(position_trailing_lock_tick_enabled=False),
             label="NG_ATM_CE_295",
             ltp=6.05,
+            tick_time=datetime.now(timezone.utc),
             token="555295",
             symbol="NATURALGAS22MAY26295CE",
             runtime_getter=_unexpected_runtime,
         )
         is False
+    )
+
+
+@pytest.mark.parametrize("age", [121, -60])
+def test_position_trailing_lock_ignores_stale_and_future_ticks(monkeypatch, age):
+    monkeypatch.setenv("QUOTE_FRESHNESS_THRESHOLD_OPTIONS_SECONDS", "120")
+    assert not mis._submit_position_trailing_lock_tick(
+        settings=SimpleNamespace(position_trailing_lock_tick_enabled=True),
+        label="NG_ATM_CE_295", ltp=6.05, token="555295", symbol="NATURALGAS22MAY26295CE",
+        tick_time=datetime.now(timezone.utc) - timedelta(seconds=age),
+        runtime_getter=lambda: pytest.fail("invalid tick reached exit engine"),
     )
 
 
@@ -198,6 +210,7 @@ def test_position_trailing_lock_tick_submit_routes_to_engine(monkeypatch):
         settings=SimpleNamespace(position_trailing_lock_tick_enabled=True),
         label="NG_ATM_CE_295",
         ltp=6.05,
+        tick_time=datetime.now(timezone.utc),
         token="555295",
         symbol="NATURALGAS22MAY26295CE",
         runtime_getter=lambda: runtime,

@@ -28,6 +28,31 @@ def test_live_does_not_fall_back_when_postgres_pnl_store_is_unavailable(monkeypa
         build_pnl_state_store(SimpleNamespace(control_plane_backend="postgres"))
 
 
+def test_shadow_pnl_uses_separate_name_and_never_falls_back_on_database_failure(monkeypatch):
+    settings = SimpleNamespace(control_plane_backend="postgres")
+    monkeypatch.setenv("PNL_STATE_BACKEND", "postgres")
+    monkeypatch.setenv("PNL_STATE_TABLE", "account_marks")
+    monkeypatch.setattr("app.pnl.state_store.get_control_plane_dsn", lambda _: "test")
+    monkeypatch.setattr("app.pnl.state_store.PostgresPnLStateStore._ensure_schema", lambda self: None)
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    assert build_pnl_state_store(settings)._table == "shadow_account_marks"
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    assert build_pnl_state_store(settings)._table == "account_marks"
+    monkeypatch.setenv("PNL_STATE_TABLE", "SHADOW_account_marks")
+    with pytest.raises(ValueError, match="SHADOW P&L namespace"):
+        build_pnl_state_store(settings)
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    monkeypatch.setenv("PNL_STATE_TABLE", "x" * 60)
+    with pytest.raises(ValueError, match="truncated"):
+        build_pnl_state_store(settings)
+    monkeypatch.delenv("PNL_STATE_TABLE")
+    def fail(_):
+        raise RuntimeError("storage unavailable")
+    monkeypatch.setattr("app.pnl.state_store.get_control_plane_dsn", fail)
+    with pytest.raises(RuntimeError, match="SHADOW PostgreSQL"):
+        build_pnl_state_store(settings)
+
+
 def test_shared_state_store_keeps_snapshots_across_engine_instances(monkeypatch):
     monkeypatch.setenv("PNL_STATE_BACKEND", "memory")
     monkeypatch.setattr(

@@ -1180,7 +1180,9 @@ def sync_positions_with_broker(
                                 label, _cb_exc,
                             )
                     # Registry path: always fires, even if callback is None or routing table changes.
-                    position_flat_registry.notify(label=str(label), reason="pos_sync_strong_flat")
+                    position_flat_registry.notify(
+                        label=str(label), reason="pos_sync_strong_flat", source_risk=risk_manager,
+                    )
             except Exception as exc:
                 logger.warning("[POS_SYNC] Failed to close stale position %s: %s", label, exc)
                 result.errors.append(str(exc))

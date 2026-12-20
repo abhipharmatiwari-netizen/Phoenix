@@ -118,6 +118,43 @@ async def test_shadow_client_supports_partial_fill_probability(monkeypatch, tmp_
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("seed", ["42", "session-A"])
+async def test_seeded_fills_repeat_across_restart_and_isolate_slippage(monkeypatch, tmp_path, seed):
+    monkeypatch.setenv("SHADOW_FILL_LATENCY_MS", "0")
+    monkeypatch.setenv("SHADOW_SLIPPAGE_ABS", "0")
+    monkeypatch.setenv("SHADOW_SLIPPAGE_MIN_TICKS", "0")
+    monkeypatch.setenv("SHADOW_TICK_SIZE", "0.05")
+    monkeypatch.setenv("SHADOW_PARTIAL_FILL_PROB", "0.5")
+    monkeypatch.setenv("SHADOW_RNG_SEED", seed)
+    symbol = "SEED_REPLAY"
+    _set_market("SEED_REPLAY_LABEL", symbol, 100.0)
+
+    async def replay(name, *, restart=False, slippage="0"):
+        monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path / name))
+        monkeypatch.setenv("SHADOW_SLIPPAGE_BPS", slippage)
+        fills = []
+        client = ShadowBrokerClient(_account())
+        for i in range(20):
+            if restart and i in (5, 11):
+                client = ShadowBrokerClient(_account())
+            resp = await client.place_order(OrderRequest(
+                symbol=symbol, symbol_token="tok-1", quantity=10, side=OrderSide.BUY,
+                order_type=OrderType.MARKET, product_type=ProductType.INTRADAY,
+                time_in_force=TimeInForce.DAY,
+            ))
+            fills.append((resp.broker_order_id, resp.status, resp.filled_quantity, resp.average_price))
+        return fills
+
+    baseline = await replay("baseline")
+    assert {row[2] for row in baseline} == {5, 10}
+    assert await replay("restarted", restart=True) == baseline
+    changed = await replay("slippage", slippage="10")
+    assert [row[:3] for row in changed] == [row[:3] for row in baseline]
+    for before, after in zip(baseline, changed):
+        assert after[3] - before[3] == pytest.approx(0.10)
+
+
+@pytest.mark.anyio
 async def test_shadow_client_rejects_when_ltp_unavailable(monkeypatch, tmp_path):
     monkeypatch.setenv("SHADOW_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("SHADOW_FILL_LATENCY_MS", "0")

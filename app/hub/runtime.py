@@ -24,6 +24,7 @@ from app.config.settings import get_settings
 from app.core.clock import IClock, SystemClock
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.hub.hub import Hub
+from app.hub.mode_checkpoint import build_mode_checkpoints
 from app.hub.routing_table import get_global_routing_table
 from app.data.state_store import StateStore
 from app.risk.capital_engine import CapitalEngine
@@ -33,6 +34,7 @@ from app.pnl.pnl_engine import PnLEngine
 from app.pnl.state_store import build_pnl_state_store
 from app.pnl.profit_engine import ProfitEngine as SweepProfitEngine
 from app.pnl.profit_lock import PostgresProfitLockBackend, ProfitLockManager
+from app.pnl.shadow_protection import ShadowPositionTrailingBackend, ShadowProfitLockBackend
 from app.pnl.position_trailing_lock import (
     PositionTrailingLockManager,
     PostgresPositionTrailingLockBackend,
@@ -83,9 +85,25 @@ def _build_profit_lock_manager(settings: Any) -> ProfitLockManager:
     backend = None
     if _runtime_trade_mode() == "LIVE" and settings.profit_lock_enabled:
         backend = PostgresProfitLockBackend(dsn=get_sweep_state_dsn(settings))
+    elif _runtime_trade_mode() == "SHADOW" and settings.profit_lock_enabled:
+        backend = ShadowProfitLockBackend()
     return ProfitLockManager(
         default_time_zone=settings.default_time_zone, backend=backend
     )
+
+
+def _build_position_trailing_backend(settings: Any):
+    mode = _runtime_trade_mode()
+    if mode == "SHADOW":
+        return ShadowPositionTrailingBackend()
+    if mode == "LIVE":
+        try:
+            return PostgresPositionTrailingLockBackend(dsn=get_sweep_state_dsn(settings))
+        except Exception as exc:
+            if settings.position_trailing_lock_enabled:
+                raise RuntimeError("LIVE trailing profit lock requires durable position peaks") from exc
+            logger.warning("Position trailing is disabled and its LIVE backend is unavailable")
+    return None
 
 
 def _requires_durable_sweep_state() -> bool:
@@ -352,6 +370,7 @@ class HubRuntime:
             processed_store=self.processed_trade_store,
         )
         self.hub = Hub(
+            mode_checkpoints=build_mode_checkpoints(self.settings, _runtime_trade_mode()),
             pnl_engine=self.pnl_engine,
             position_ownership_store=self.position_ownership_store,
             external_fill_reconciler=self.external_fill_reconciler,
@@ -393,6 +412,12 @@ class HubRuntime:
 
         self.hub.set_position_authority_auto_recovery(
             _position_authority_auto_recovery
+        )
+        from app.hub.mode_transition import account_blocker
+        self.hub.set_mode_check(
+            lambda runner, *, leaving_shadow: account_blocker(
+                self, runner, leaving_shadow=leaving_shadow,
+            )
         )
 
         # Trading circuit breaker (RISK-5.4)
@@ -488,17 +513,17 @@ class HubRuntime:
         )
 
         # Per-position trailing profit lock (independent of account-level lock).
-        # Postgres-backed in LIVE so peaks survive restarts; no-op backend
-        # otherwise. Engine is instantiated unconditionally; the engine's own
-        # `_enabled()` check (driven by POSITION_TRAILING_LOCK_ENABLED) gates
-        # whether it actually evaluates anything.
-        position_trailing_backend = None
+        # LIVE uses PostgreSQL. SHADOW keeps peaks and pending exits beside
+        # virtual broker state and never opens the LIVE protection tables.
+        position_trailing_backend = _build_position_trailing_backend(self.settings)
         # Issue #251: durable backend for trailing-lock INFLIGHT MARKERS
         # (the duplicate-fill guard). Persisting these to Postgres means a
         # process restart between submit_order and broker terminal
         # confirmation no longer drops the guard.
         position_trailing_inflight_backend = (
-            _NoopPositionTrailingLockInflightBackend()
+            position_trailing_backend
+            if isinstance(position_trailing_backend, ShadowPositionTrailingBackend)
+            else _NoopPositionTrailingLockInflightBackend()
         )
         # PR #261 round-2 review P1 (runtime.py:539): when the durable
         # backend cannot be constructed in LIVE, refusing to continue
@@ -522,20 +547,6 @@ class HubRuntime:
         _live = _runtime_trade_mode() == "LIVE"
         _inflight_disabled_in_live = False
         if _live:
-            try:
-                position_trailing_backend = PostgresPositionTrailingLockBackend(
-                    dsn=get_sweep_state_dsn(self.settings)
-                )
-            except Exception as exc:
-                if self.settings.position_trailing_lock_enabled:
-                    raise RuntimeError(
-                        "LIVE trailing profit lock requires durable position peaks"
-                    ) from exc
-                logger.warning(
-                    "position_trailing_lock: Postgres backend init failed; "
-                    "trailing lock will run with in-memory state only: %s",
-                    exc,
-                )
             try:
                 position_trailing_inflight_backend = (
                     PostgresPositionTrailingLockInflightBackend(

@@ -152,6 +152,31 @@ def test_schema_guard_strict_mode_rejects_missing_kill_switch_block_exits_column
         )
 
 
+def test_schema_guard_requires_profit_lock_observation_for_postgres(monkeypatch):
+    settings = _settings(sweep_state_backend="postgres")
+    columns = _required_columns()
+    columns["profit_lock_state"].remove("peak_observed")
+    _patch_schema_probe(
+        monkeypatch, tables=schema_guard._required_tables(settings),
+        indexes=set(schema_guard._REQUIRED_INDEXES), columns=columns,
+    )
+    with pytest.raises(RuntimeError, match=r"profit_lock_state\.peak_observed"):
+        schema_guard.check_startup_schema(settings=settings, mode="strict")
+
+
+def test_schema_guard_strict_mode_requires_execution_mode_revision(monkeypatch):
+    columns = _required_columns()
+    columns["execution_mode_checkpoints"] = columns["execution_mode_checkpoints"] - {"revision"}
+    _patch_schema_probe(
+        monkeypatch,
+        tables=schema_guard._required_tables(_settings()),
+        indexes=set(schema_guard._REQUIRED_INDEXES),
+        columns=columns,
+    )
+    with pytest.raises(RuntimeError, match=r"execution_mode_checkpoints\.revision"):
+        schema_guard.check_startup_schema(settings=_settings(), mode="strict")
+
+
 def test_schema_guard_strict_mode_rejects_missing_strategy_config_candidates(monkeypatch):
     tables = schema_guard._required_tables(_settings()) - {"strategy_config_candidates"}
     indexes = set(schema_guard._REQUIRED_INDEXES)

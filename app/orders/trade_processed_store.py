@@ -256,7 +256,7 @@ def purge_old_processed_markers(*, retain_days: int = 180) -> int:
 def build_processed_trade_store() -> ProcessedTradeStore:
     # Build durable store from configured control-plane backend.
     settings = get_settings()
-    strict_required = _is_true(
+    strict_required = (os.getenv("TRADE_MODE") or "").strip().upper() == "LIVE" or _is_true(
         os.getenv(
             "ORDER_LIFECYCLE_PERSIST_MARKERS_REQUIRED",
             str(getattr(settings, "order_lifecycle_persist_markers_required", False)),
@@ -270,7 +270,7 @@ def build_processed_trade_store() -> ProcessedTradeStore:
     if not persist_enabled:
         if strict_required:
             raise RuntimeError(
-                "ORDER_LIFECYCLE_PERSIST_MARKERS_REQUIRED=true requires durable markers; "
+                "Order lifecycle requires durable markers in LIVE or strict mode. "
                 "ORDER_LIFECYCLE_PERSIST_MARKERS is disabled"
             )
         return InMemoryProcessedTradeStore()

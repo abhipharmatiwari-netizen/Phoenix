@@ -21,6 +21,7 @@ if __package__ in (None, ""):
 from app.core.angel_login import angel_login_and_get_tokens
 from app.core.bar_persister import BarPersister
 from app.core.dashboard_bus import dashboard_bus
+from app.core.quote_freshness import quote_age_error
 from app.core.indicators_engine import GapBackfillRequest, MultiInstrumentIndicatorEngine
 from app.core.maintenance import MaintenanceManager, get_trading_session_calendar
 from app.core.order_client import AngelOrderClient
@@ -192,11 +193,14 @@ def _submit_position_trailing_lock_tick(
     settings: Any,
     label: str,
     ltp: float,
+    tick_time: datetime,
     token: Optional[str] = None,
     symbol: Optional[str] = None,
     runtime_getter: Optional[Callable[[], Any]] = None,
 ) -> bool:
     if not bool(getattr(settings, "position_trailing_lock_tick_enabled", False)):
+        return False
+    if quote_age_error(symbol or label, tick_time, as_of=datetime.now(timezone.utc)):
         return False
     try:
         price = float(ltp)
@@ -268,6 +272,15 @@ _UNIVERSE_AUTH_ERROR_MARKERS = (
     "token expired",
     "unauthorized",
 )
+
+
+def _stream_loss_limits(risk_cfg: Mapping[str, Any], env: Mapping[str, str]) -> tuple[float, float, float]:
+    """Resolve the stream manager's day loss, maximum daily loss and drawdown."""
+    return (
+        float(env.get("RISK_DAY_LOSS_LIMIT", "0")),
+        float(env.get("RISK_MAX_DAILY_LOSS", str(risk_cfg.get("max_daily_loss", "0")))),
+        float(env.get("RISK_MAX_INTRADAY_DRAWDOWN", str(risk_cfg.get("max_intraday_drawdown", "0")))),
+    )
 
 
 def _utc_now_iso() -> str:
@@ -2562,16 +2575,7 @@ def stream_multi_instruments(
             str(risk_cfg.get("max_open_spreads_per_underlying", "1")),
         )
     )
-    day_loss_limit = float(os.getenv("RISK_DAY_LOSS_LIMIT", "0"))
-    max_daily_loss = float(
-        os.getenv("RISK_MAX_DAILY_LOSS", str(risk_cfg.get("max_daily_loss", "0")))
-    )
-    max_intraday_drawdown = float(
-        os.getenv(
-            "RISK_MAX_INTRADAY_DRAWDOWN",
-            str(risk_cfg.get("max_intraday_drawdown", "0")),
-        )
-    )
+    day_loss_limit, max_daily_loss, max_intraday_drawdown = _stream_loss_limits(risk_cfg, os.environ)
     kill_switch_square_off = os.getenv(
         "RISK_KILL_SWITCH_SQUARE_OFF_OPEN_POSITIONS",
         str(risk_cfg.get("kill_switch_square_off_open_positions", "true")),
@@ -4479,7 +4483,10 @@ def stream_multi_instruments(
                 strategy.on_tick(label, ltp)
 
     # Process tick data, update indicators, and run strategies.
-    def _process_tick_message(message: dict, *, enqueued_mono: Optional[float] = None):
+    def _process_tick_message(
+        message: dict, *, enqueued_mono: Optional[float] = None,
+        received_at: Optional[datetime] = None,
+    ):
         if enqueued_mono is not None:
             _set_tick_flow_metrics(
                 tick_metrics,
@@ -4572,7 +4579,10 @@ def stream_multi_instruments(
 
         # Log dashboard bus update
         # logger.debug(f"📊 [DASHBOARD] Recording tick for {label}: {ltp}")
-        dashboard_bus.record_tick(label, ltp, ts)
+        # Queue delays count toward quote age. Keep the processing clock for
+        # session checks and compare it with the original receipt time.
+        quote_time = received_at or ts
+        dashboard_bus.record_tick(label, ltp, quote_time)
 
         if getattr(settings, "position_trailing_lock_tick_enabled", False):
             tick_symbol = None
@@ -4586,6 +4596,7 @@ def stream_multi_instruments(
                 settings=settings,
                 label=label,
                 ltp=ltp,
+                tick_time=quote_time,
                 token=token,
                 symbol=str(tick_symbol) if tick_symbol else None,
             )
@@ -4720,6 +4731,7 @@ def stream_multi_instruments(
 
     def on_data(wsapp, message: dict):
         try:
+            received_at = datetime.now(timezone.utc)
             payload = _copy_tick_message(message)
             enqueued_mono = time.monotonic()
             token_key = "%s:%s" % (
@@ -4731,6 +4743,7 @@ def stream_multi_instruments(
                 lambda payload=payload, enqueued_mono=enqueued_mono: _process_tick_message(
                     payload,
                     enqueued_mono=enqueued_mono,
+                    received_at=received_at,
                 ),
                 description="tick",
             )

@@ -22,6 +22,7 @@ except Exception:  # pragma: no cover - optional in lightweight test environment
     dict_row = None
 
 from app.config.settings import Settings, get_settings
+from app.core.execution_mode import process_trade_mode
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.postgres import connect_with_retry, get_control_plane_dsn
 from app.pnl.types import OpenPositionBasis, PnLSnapshot, PnLSnapshotKey
@@ -667,26 +668,37 @@ def _firestore_collection_name(settings: Settings) -> str:
     return os.getenv("PNL_STATE_COLLECTION", f"{prefix}pnl_snapshots")
 
 
+def _pnl_namespace(name: str, mode: str) -> str:
+    """Keep the existing LIVE name and reserve an isolated SHADOW namespace."""
+    if mode == "LIVE" and name.lower().startswith("shadow_"):
+        raise ValueError("LIVE cannot use the SHADOW P&L namespace")
+    return f"shadow_{name}" if mode == "SHADOW" else name
+
+
 def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
     settings = settings or get_settings()
-    live = str(os.getenv("TRADE_MODE", "")).strip().upper() == "LIVE"
+    mode = process_trade_mode()
+    durable = mode in {"LIVE", "SHADOW"}
     backend = str(
         os.getenv("PNL_STATE_BACKEND", settings.control_plane_backend or "firestore")
     ).strip().lower()
 
     if backend in {"inmemory", "memory", "local"}:
-        if live:
+        if mode == "LIVE":
             raise RuntimeError("LIVE requires a durable P&L state store")
         return InMemoryPnLStateStore()
 
     if backend in {"postgres", "pg", "db", "database"}:
-        table_name = os.getenv("PNL_STATE_TABLE", "pnl_snapshots")
+        name = _safe_identifier(os.getenv("PNL_STATE_TABLE", ""), "pnl_snapshots")
+        table_name = _pnl_namespace(name, mode)
+        if mode == "SHADOW" and len(table_name.encode("utf-8")) > 63:
+            raise ValueError("SHADOW P&L table name would be truncated by PostgreSQL")
         try:
             dsn = get_control_plane_dsn(settings)
             return PostgresPnLStateStore(dsn=dsn, table_name=table_name)
         except Exception as exc:
-            if live:
-                raise RuntimeError("LIVE PostgreSQL P&L state store is unavailable") from exc
+            if durable:
+                raise RuntimeError(f"{mode} PostgreSQL P&L state store is unavailable") from exc
             logger.warning(
                 "PnL state backend postgres unavailable; falling back to in-memory: %s",
                 exc,
@@ -696,8 +708,8 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
     if backend in {"redis", "cache"}:
         redis_url = str(os.getenv("PNL_STATE_REDIS_URL", "")).strip()
         if not redis_url:
-            if live:
-                raise RuntimeError("LIVE Redis P&L state requires PNL_STATE_REDIS_URL")
+            if durable:
+                raise RuntimeError(f"{mode} Redis P&L state requires PNL_STATE_REDIS_URL")
             logger.warning(
                 "PnL state backend redis requested but PNL_STATE_REDIS_URL is missing; falling back to in-memory"
             )
@@ -709,11 +721,11 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
             client.ping()
             return RedisPnLStateStore(
                 redis_client=client,
-                key_prefix=os.getenv("PNL_STATE_REDIS_PREFIX", "pnl_snapshot"),
+                key_prefix=_pnl_namespace(os.getenv("PNL_STATE_REDIS_PREFIX", "").strip() or "pnl_snapshot", mode),
             )
         except Exception as exc:
-            if live:
-                raise RuntimeError("LIVE Redis P&L state store is unavailable") from exc
+            if durable:
+                raise RuntimeError(f"{mode} Redis P&L state store is unavailable") from exc
             logger.warning(
                 "PnL state backend redis unavailable; falling back to in-memory: %s",
                 exc,
@@ -726,11 +738,11 @@ def build_pnl_state_store(settings: Optional[Settings] = None) -> PnLStateStore:
         client = firestore.Client(project=settings.gcp_project_id or None)
         return FirestorePnLStateStore(
             client=client,
-            collection_name=_firestore_collection_name(settings),
+            collection_name=_pnl_namespace(_firestore_collection_name(settings), mode),
         )
     except Exception as exc:
-        if live:
-            raise RuntimeError("LIVE Firestore P&L state store is unavailable") from exc
+        if durable:
+            raise RuntimeError(f"{mode} Firestore P&L state store is unavailable") from exc
         logger.warning(
             "PnL state backend firestore unavailable; falling back to in-memory: %s",
             exc,

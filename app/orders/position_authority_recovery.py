@@ -346,18 +346,20 @@ def _persist_flat_clear(
             contract_key = _parse_contract_key_text(getattr(prior, "contract_key", ""))
             storage_key = _contract_storage_key(contract_key)
             if storage_key is not None:
-                underlying, expiry, strike, option_right, _product_type = storage_key
+                underlying, expiry, strike, option_right, product_type = storage_key
                 cur.execute(
                     "DELETE FROM position_ownership_ledger "
                     "WHERE broker_account_id = %s AND underlying = %s "
                     "AND expiry = %s AND strike = %s "
-                    "AND option_right = %s",
+                    "AND option_right = %s AND product_type = %s AND tenant_id = %s",
                     (
                         broker_account_id,
                         underlying,
                         expiry,
                         strike,
                         option_right,
+                        product_type,
+                        prior.tenant_id,
                     ),
                 )
                 ledger_deleted = int(cur.rowcount or 0)

@@ -672,6 +672,8 @@ class RiskManager:
             except ValueError:
                 pass
         self._load_state()
+        # Restored marks are historical until every open contract is revalued.
+        self._open_valuation_available = not self.open_positions
         if self._reset_daily_if_new_day(datetime.now(timezone.utc)):
             self._persist_state()
         self._publish_account_loss_guard(source="startup")
@@ -870,6 +872,8 @@ class RiskManager:
             resolved_total = (
                 self.last_total_pnl if total_pnl is None else float(total_pnl)
             )
+            if not self._open_valuation_available:
+                resolved_unrealized = resolved_total = None
             max_daily_loss = self.max_daily_loss
             max_intraday_drawdown = self.max_intraday_drawdown
             kill_switch_activated = self.kill_switch_activated
@@ -2676,6 +2680,7 @@ class RiskManager:
         self.daily_peak_total_pnl = 0.0
         self.last_unrealized_pnl = 0.0
         self.last_total_pnl = 0.0
+        self._open_valuation_available = not self.open_positions
         self.kill_switch_activated = False
         # Issue #218 (PR #231 review): a fresh trading day is a new
         # legacy-auto-trip episode. Reset the bridge-success tracker so a
@@ -2692,46 +2697,54 @@ class RiskManager:
         self._publish_account_loss_guard(source="new_day_reset")
         return True
 
-    def _compute_open_unrealized_pnl(self) -> float:
+    def _value_open_positions(
+        self, *, as_of: datetime
+    ) -> tuple[Optional[float], Dict[str, float]]:
+        """Value the held contracts once for both loss checks and square-off."""
         with self._state_lock:
-            positions_snapshot = {
+            positions = {
                 str(label): dict(entry)
                 for label, entry in self.open_positions.items()
                 if isinstance(entry, dict)
             }
+            complete = len(positions) == len(self.open_positions)
+        marks: Dict[str, float] = {}
         unrealized_total = 0.0
-        for label, entry in positions_snapshot.items():
-            qty = float(entry.get("qty") or 0.0)
-            if qty <= 0:
-                continue
-            side = str(entry.get("side") or "SELL").strip().upper()
-            entry_price = float(entry.get("entry_price") or 0.0)
+        for label, entry in positions.items():
+            # Labels such as ATM and OTM can be reassigned. Only a stored
+            # contract identity or a direct symbol tick can identify the holding.
+            symbol = entry.get("tradingsymbol") or entry.get("symbol")
+            token = entry.get("symboltoken") or entry.get("symbol_token")
+            if not symbol and not token:
+                symbol = label
             meta = self.instrument_meta.get(label, {})
-            lot_size = float(entry.get("lot_size") or meta.get("lot_size") or 1.0)
-            last_price = dashboard_bus.get_last_price(label)
-            if last_price is None:
-                # Try instrument symbol/token lookup as fallback
-                tradingsymbol = entry.get("tradingsymbol") or entry.get("symbol")
-                symboltoken = entry.get("symboltoken") or entry.get("symbol_token")
-                if tradingsymbol or symboltoken:
-                    _fn = getattr(dashboard_bus, "get_last_price_for_instrument", None)
-                    if callable(_fn):
-                        last_price = _fn(symbol=tradingsymbol, token=symboltoken)
-            if last_price is None:
-                last_price = float(entry.get("avg_price", 0.0) or 0.0)
-                if last_price > 0:
-                    logger.warning(
-                        "[RISK] kill_switch_mark_stale: label=%s using broker avg_price=%s "
-                        "— stream mark unavailable. Drawdown may be inaccurate.",
-                        label, last_price,
-                    )
-            if last_price is None:
-                last_price = entry_price
-            side_mult = 1.0 if side == "BUY" else -1.0
-            unrealized_total += (
-                (float(last_price) - entry_price) * side_mult * qty * lot_size
+            try:
+                qty = float(entry.get("qty"))
+                if qty == 0:
+                    continue
+                entry_price = float(entry.get("entry_price") or 0.0)
+                lot_size = float(entry.get("lot_size", meta.get("lot_size", 1)))
+            except (TypeError, ValueError, OverflowError):
+                complete = False
+                continue
+            side = str(entry.get("side") or "").strip().upper()
+            if side not in {"BUY", "SELL"} or not all(
+                math.isfinite(value) and value > 0 for value in (qty, entry_price, lot_size)
+            ):
+                complete = False
+                continue
+            price, _ = dashboard_bus.get_fresh_contract_price(
+                symbol=symbol or "", token=token, as_of=as_of, allow_token_only=True,
             )
-        return float(unrealized_total)
+            if price is None:
+                complete = False
+                continue
+            marks[label] = price
+            direction = 1.0 if side == "BUY" else -1.0
+            unrealized_total += (price - entry_price) * direction * qty * lot_size
+        if not complete or not math.isfinite(unrealized_total):
+            return None, marks
+        return unrealized_total, marks
 
     @staticmethod
     def _position_net_qty_for_flat_check(position: Any) -> Optional[int]:
@@ -3160,13 +3173,13 @@ class RiskManager:
                 return {
                     "kill_switch_activated": bool(self.kill_switch_activated),
                     "daily_realized_pnl": float(self.daily_realized_pnl),
-                    "unrealized_pnl": float(self.last_unrealized_pnl),
-                    "daily_total_pnl": float(self.last_total_pnl),
+                    "unrealized_pnl": self.last_unrealized_pnl if self._open_valuation_available else None,
+                    "daily_total_pnl": self.last_total_pnl if self._open_valuation_available else None,
                     "daily_peak_equity": float(self.daily_peak_equity),
                     "daily_peak_total_pnl": float(self.daily_peak_total_pnl),
                 }
         self._last_account_loss_eval_mono = now_mono
-        legacy_unrealized_pnl = self._compute_open_unrealized_pnl()
+        legacy_unrealized_pnl, ltp_lookup = self._value_open_positions(as_of=now_ts)
         authoritative_pnl = self._load_hub_authoritative_flat_account_pnl()
         authoritative_source: Optional[str] = None
         with self._state_lock:
@@ -3175,6 +3188,7 @@ class RiskManager:
             prior_total_peak = float(self.daily_peak_total_pnl)
             prior_unrealized = float(self.last_unrealized_pnl)
             prior_total = float(self.last_total_pnl)
+            previously_available = self._open_valuation_available
 
             if authoritative_pnl is not None:
                 realized_pnl = float(authoritative_pnl.realized_pnl)
@@ -3185,21 +3199,23 @@ class RiskManager:
                 self.daily_realized_pnl = realized_pnl
             else:
                 realized_pnl = float(self.daily_realized_pnl)
-                unrealized_pnl = float(legacy_unrealized_pnl)
-                total_pnl = float(realized_pnl + unrealized_pnl)
-            self.last_unrealized_pnl = float(unrealized_pnl)
-            self.last_total_pnl = float(total_pnl)
+                unrealized_pnl = legacy_unrealized_pnl
+                total_pnl = realized_pnl + unrealized_pnl if unrealized_pnl is not None else None
+            # Keep the last verified values for recovery. Never publish them
+            # as current or advance the total peak on an incomplete valuation.
+            self._open_valuation_available = total_pnl is not None
+            if total_pnl is not None and unrealized_pnl is not None:
+                self.last_unrealized_pnl = unrealized_pnl
+                self.last_total_pnl = total_pnl
+                self.daily_peak_total_pnl = max(
+                    float(self.daily_peak_total_pnl), realized_pnl, total_pnl,
+                )
             self.daily_peak_equity = max(float(self.daily_peak_equity), realized_pnl)
-            self.daily_peak_total_pnl = max(
-                float(self.daily_peak_total_pnl),
-                realized_pnl,
-                total_pnl,
-            )
             realized_peak = float(self.daily_peak_equity)
             total_peak = float(self.daily_peak_total_pnl)
 
             realized_drawdown = max(0.0, realized_peak - realized_pnl)
-            total_drawdown = max(0.0, total_peak - total_pnl)
+            total_drawdown = max(0.0, total_peak - total_pnl) if total_pnl is not None else None
 
             loss_limit = abs(float(self.max_daily_loss or 0.0))
             drawdown_limit = abs(float(self.max_intraday_drawdown or 0.0))
@@ -3207,6 +3223,7 @@ class RiskManager:
             floating_loss_hit = (
                 self._include_unrealized_in_kill_switch
                 and loss_limit > 0.0
+                and total_pnl is not None
                 and total_pnl <= -loss_limit
             )
             realized_drawdown_hit = (
@@ -3215,6 +3232,7 @@ class RiskManager:
             floating_drawdown_hit = (
                 self._include_unrealized_in_kill_switch
                 and drawdown_limit > 0.0
+                and total_drawdown is not None
                 and total_drawdown >= drawdown_limit
             )
             should_activate = not self.kill_switch_activated and (
@@ -3237,9 +3255,16 @@ class RiskManager:
             abs(prior_realized_pnl - realized_pnl) > 0.0001
             or abs(prior_realized_peak - realized_peak) > 0.0001
             or abs(prior_total_peak - total_peak) > 0.0001
-            or abs(prior_unrealized - unrealized_pnl) > 0.0001
-            or abs(prior_total - total_pnl) > 0.0001
+            or (unrealized_pnl is not None and abs(prior_unrealized - unrealized_pnl) > 0.0001)
+            or (total_pnl is not None and abs(prior_total - total_pnl) > 0.0001)
         )
+        if total_pnl is None and previously_available:
+            logger.warning(
+                "[RISK] kill_switch_mark_stale: incomplete valuation, floating P&L and "
+                "drawdown unavailable. Realized limits remain active."
+            )
+        elif total_pnl is not None and not previously_available:
+            logger.info("[RISK] Account valuation recovered")
         if (
             authoritative_source is not None
             and abs(prior_realized_pnl - realized_pnl) > 0.0001
@@ -3266,12 +3291,6 @@ class RiskManager:
         # publisher is observable as live.
         self._publish_legacy_kill_switch_state_to_hub()
         if should_activate:
-            ltp_lookup = {
-                label: float(price)
-                for label in open_labels
-                for price in [dashboard_bus.get_last_price(label)]
-                if price is not None
-            }
             hit_reasons = []
             if realized_loss_hit:
                 hit_reasons.append("realized_loss")
@@ -3282,12 +3301,12 @@ class RiskManager:
             if floating_drawdown_hit:
                 hit_reasons.append("floating_drawdown")
             logger.error(
-                "[RISK] Kill-switch activated: realized=%.2f unrealized=%.2f total=%.2f realized_dd=%.2f total_dd=%.2f (loss_lim=%.2f, dd_lim=%.2f) evaluation_source=%s open_positions=%s reasons=%s",
+                "[RISK] Kill-switch activated: realized=%.2f unrealized=%s total=%s realized_dd=%.2f total_dd=%s (loss_lim=%.2f, dd_lim=%.2f) evaluation_source=%s open_positions=%s reasons=%s",
                 realized_pnl,
-                unrealized_pnl,
-                total_pnl,
+                f"{unrealized_pnl:.2f}" if unrealized_pnl is not None else "unavailable",
+                f"{total_pnl:.2f}" if total_pnl is not None else "unavailable",
                 realized_drawdown,
-                total_drawdown,
+                f"{total_drawdown:.2f}" if total_drawdown is not None else "unavailable",
                 self.max_daily_loss,
                 self.max_intraday_drawdown,
                 source,
@@ -3348,12 +3367,12 @@ class RiskManager:
         return {
             "kill_switch_activated": bool(self.kill_switch_activated),
             "daily_realized_pnl": float(realized_pnl),
-            "unrealized_pnl": float(unrealized_pnl),
-            "daily_total_pnl": float(total_pnl),
+            "unrealized_pnl": unrealized_pnl,
+            "daily_total_pnl": total_pnl,
             "daily_peak_equity": float(realized_peak),
             "daily_peak_total_pnl": float(total_peak),
             "realized_drawdown": float(realized_drawdown),
-            "total_drawdown": float(total_drawdown),
+            "total_drawdown": total_drawdown,
         }
 
     # Get risk limit settings for a specific underlying.
@@ -4760,11 +4779,21 @@ class RiskManager:
             )
 
         if not is_closing:
-            self.evaluate_account_loss(
+            loss_state = self.evaluate_account_loss(
                 now=now_ts,
                 source="place_order",
                 force=True,
             )
+            if (
+                not self.kill_switch_activated
+                and self._include_unrealized_in_kill_switch
+                and loss_state["daily_total_pnl"] is None
+            ):
+                return self._make_decision(
+                    allowed=False, reason="missing_pnl_fail_closed",
+                    label=label, side=side, qty=qty,
+                    strategy_name=strategy_name, template_name=template_name,
+                )
         if self.kill_switch_activated:
             if not is_closing:
                 logger.warning("%s Kill switch active, blocking new entries", mode_tag)

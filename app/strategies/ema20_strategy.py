@@ -17,6 +17,7 @@ from app.core.universe_builder import normalize_historical_exchange
 from app.config.boot_config import StrategyValueResolver
 from app.core.lot_size import lot_size_for_symbol_optional
 from app.orders.strategy_bridge import place_order_via_bridge
+from app.orders.order_state import classify_broker_status, is_terminal_fill
 from app.strategies.identifiers import EMA20_STRATEGY_ID
 from app.strategies.naming import canonicalize_strategy_name
 from app.strategies.restart_state import is_recovery_position_marker
@@ -603,12 +604,12 @@ class Ema20Strategy(BaseStrategy):
             len(self._managed_positions),
         )
 
-    def _is_live_trade_mode(self) -> bool:
+    def _requires_exit_position_evidence(self) -> bool:
         rm = getattr(self, "risk_manager", None)
         mode = getattr(rm, "current_trade_mode", None)
         if mode in (None, ""):
             mode = self._cfg.env.get("TRADE_MODE") or os.getenv("TRADE_MODE")
-        return str(mode or "").strip().upper() == "LIVE"
+        return str(mode or "").strip().upper() in {"LIVE", "SHADOW"}
 
     def _should_defer_pending_exit_sync(
         self,
@@ -661,10 +662,10 @@ class Ema20Strategy(BaseStrategy):
                 age,
             )
             return True
-        if self._is_live_trade_mode():
+        if self._requires_exit_position_evidence():
             logger.warning(
                 "[%s] EMA20 skipped synced position adoption after pending exit; "
-                "broker state is unknown in LIVE | label=%s broker_symbol=%s source=%s "
+                "position state is unknown | label=%s broker_symbol=%s source=%s "
                 "pending_age=%.1fs",
                 self.env_prefix,
                 label,
@@ -769,6 +770,8 @@ class Ema20Strategy(BaseStrategy):
                 )
                 restored_position.tp_price = float(existing.tp_price)
                 restored_position.entry_time = existing.entry_time
+                restored_position.execution_mode = existing.execution_mode
+                restored_position.entry_order_id = existing.entry_order_id
                 restored_position.fill_price_confirmed = existing.fill_price_confirmed
                 restored_position.original_qty = existing.original_qty
                 restored_position.tp1_filled = existing.tp1_filled
@@ -1751,6 +1754,10 @@ class Ema20Strategy(BaseStrategy):
             return
         self.sync_position_from_risk_manager(source="pre_entry")
         if self._managed_positions:
+            logger.info(
+                "[%s] EMA20_ENTRY_SUPPRESSED reason=managed_position_pending_flat count=%d",
+                self.env_prefix, len(self._managed_positions),
+            )
             return
         if self._matching_risk_positions():
             logger.warning(
@@ -1957,9 +1964,23 @@ class Ema20Strategy(BaseStrategy):
             best_price=entry_price,
             trail_active=False,
             entry_time=self._now_utc(),
+            entry_order_id=str(getattr(response, "broker_order_id", "") or ""),
+            execution_mode=(
+                "SHADOW" if getattr(response, "virtual", None) is True
+                else getattr(response, "execution_mode", None)
+            ),
             strategy_context=dict(entry_strategy_context),
             original_qty=effective_lots,  # PHX#182: track full position size for partial-exit math
         )
+        # An immediate fill may arrive before the first option tick or before
+        # position sync. Anchor protection to the confirmed option premium.
+        fill_price = self._parse_non_negative_float(getattr(response, "average_price", None))
+        filled = self._positive_int(getattr(response, "filled_quantity", None))
+        if (is_terminal_fill(classify_broker_status(status)) and fill_price and filled
+                and (requested_broker_qty is None or filled == requested_broker_qty)):
+            self._managed_positions[ce_label].adjust_for_fill_price(
+                fill_price=fill_price, sl_pct=sl_pct_live, tp_pct=tp_pct_live,
+            )
         self._sync_primary_position()
         if self._dynamic_enabled and self._policy_engine is not None:
             self._frozen_params = self._policy_engine.snapshot_entry_params(self._effective_params)
@@ -2545,10 +2566,10 @@ class Ema20Strategy(BaseStrategy):
                     reason="pending_exit_broker_flat",
                 )
                 return
-            if broker_state is None and self._is_live_trade_mode():
+            if broker_state is None and self._requires_exit_position_evidence():
                 logger.error(
                     "[%s][ALERT] EMA20 pending-exit guard exceeded max age but "
-                    "broker state is unknown in LIVE; suppressing duplicate exit | "
+                    "position state is unknown, suppressing duplicate exit | "
                     "label=%s broker_symbol=%s reason=%s pending_age=%.1fs max=%.1fs",
                     self.env_prefix,
                     pos.option_label,
@@ -2630,7 +2651,9 @@ class Ema20Strategy(BaseStrategy):
             limit_price=None,
             stop_price=None,
             tag=f"EMA20_EXIT_{reason}",
+            exit_reason=reason,
             purpose=OrderPurpose.EXIT,
+            origin_execution_mode=pos.execution_mode,
             require_position_evidence=require_position_evidence,
             exchange=exchange,
             symbol_token=str(token) if token is not None else None,
@@ -2886,7 +2909,7 @@ class Ema20Strategy(BaseStrategy):
         rm = getattr(self, "risk_manager", None)
         open_pos = getattr(rm, "open_positions", None)
         if open_pos is None:
-            return not self._is_live_trade_mode()
+            return not self._requires_exit_position_evidence()
         entry = open_pos.get(pos.option_label) or {}
         return (
             self._positive_int(entry.get("qty")) is not None
@@ -2975,6 +2998,8 @@ class Ema20Position:
     giveback_armed: bool = False
     # PHX#184: set True once the time-decay window has tightened tp_price.
     decay_window_applied: bool = False
+    execution_mode: Optional[str] = None
+    entry_order_id: Optional[str] = None
 
     @property
     def exit_guard_key(self) -> str:

@@ -110,6 +110,11 @@ class _OrderProbe:
 
 
 def _extract_probe(order: Any) -> Optional[_OrderProbe]:
+    # Simulated fills belong to the virtual lifecycle even if its outbox
+    # record has already expired. Never classify them as external fills.
+    if (_field(order, "virtual") is True
+            or str(_field(order, "execution_mode") or "").strip().upper() == "SHADOW"):
+        return None
     raw_status = str(_field(order, "status") or "").strip().upper()
     if raw_status not in _TERMINAL_FILLED_STATUSES:
         return None

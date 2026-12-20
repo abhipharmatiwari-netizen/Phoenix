@@ -87,6 +87,28 @@ def _raw_order_row(*, status: str) -> dict:
     }
 
 
+def test_shadow_process_blocks_existing_angel_client(monkeypatch):
+    client = AngelBrokerClient(_dummy_account(), _dummy_secrets())
+    stub = _StubOrderClient()
+    client._order_client = stub
+    monkeypatch.setenv("TRADE_MODE", "SHADOW")
+    request = OrderRequest(
+        symbol="TEST", quantity=1, side=OrderSide.BUY,
+        order_type=OrderType.MARKET, product_type=ProductType.INTRADAY,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        asyncio.run(client.place_order(request))
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        asyncio.run(client.cancel_order("test-only"))
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    request.origin_execution_mode = "SHADOW"
+    with pytest.raises(RuntimeError, match="SHADOW"):
+        asyncio.run(client.place_order(request))
+    assert stub.last_kwargs is None
+    assert stub.last_cancel_kwargs is None
+
+
 def test_place_order_uses_exchange_and_token_when_provided():
     client = AngelBrokerClient(_dummy_account(), _dummy_secrets())
     stub = _StubOrderClient()

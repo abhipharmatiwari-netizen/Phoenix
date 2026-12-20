@@ -5,6 +5,7 @@ Profit lock state manager for trailing daily profit protection.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Optional, Protocol, Tuple, runtime_checkable
@@ -25,6 +26,8 @@ class ProfitLockState:
     peak_total_pnl: float = 0.0
     last_update_ts: Optional[str] = None
     last_exit_attempt_ts: Optional[str] = None
+    # Older rows may reflect gross sale proceeds from the legacy fill ledger.
+    peak_observed: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize state to a plain dict (suitable for JSON/JSONB storage)."""
@@ -34,6 +37,7 @@ class ProfitLockState:
             "last_reset_date": self.last_reset_date,
             "target_reached": self.target_reached,
             "peak_total_pnl": self.peak_total_pnl,
+            "peak_observed": self.peak_observed,
             "last_update_ts": self.last_update_ts,
             "last_exit_attempt_ts": self.last_exit_attempt_ts,
         }
@@ -46,6 +50,7 @@ class ProfitLockState:
             broker_account_id=str(data.get("broker_account_id", "")),
             last_reset_date=str(data.get("last_reset_date", "")),
             target_reached=bool(data.get("target_reached", False)),
+            peak_observed=data.get("peak_observed") is True,
             peak_total_pnl=float(data.get("peak_total_pnl", 0.0)),  # type: ignore[arg-type]
             last_update_ts=data.get("last_update_ts") if data.get("last_update_ts") is not None else None,  # type: ignore[arg-type]
             last_exit_attempt_ts=data.get("last_exit_attempt_ts") if data.get("last_exit_attempt_ts") is not None else None,  # type: ignore[arg-type]
@@ -85,6 +90,7 @@ class PostgresProfitLockBackend:
         last_reset_date      TEXT NOT NULL,
         target_reached       BOOLEAN NOT NULL DEFAULT FALSE,
         peak_total_pnl       DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        peak_observed        BOOLEAN NOT NULL DEFAULT FALSE,
         last_update_ts       TEXT,
         last_exit_attempt_ts TEXT,
         updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -96,12 +102,13 @@ class PostgresProfitLockBackend:
     INSERT INTO profit_lock_state
         (tenant_id, broker_account_id, last_reset_date,
          target_reached, peak_total_pnl, last_update_ts,
-         last_exit_attempt_ts, updated_at)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+         last_exit_attempt_ts, updated_at, peak_observed)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (tenant_id, broker_account_id) DO UPDATE SET
         last_reset_date      = EXCLUDED.last_reset_date,
         target_reached       = EXCLUDED.target_reached,
         peak_total_pnl       = EXCLUDED.peak_total_pnl,
+        peak_observed        = EXCLUDED.peak_observed,
         last_update_ts       = EXCLUDED.last_update_ts,
         last_exit_attempt_ts = EXCLUDED.last_exit_attempt_ts,
         updated_at           = EXCLUDED.updated_at;
@@ -109,7 +116,7 @@ class PostgresProfitLockBackend:
 
     _SELECT = """
     SELECT last_reset_date, target_reached, peak_total_pnl,
-           last_update_ts, last_exit_attempt_ts
+           last_update_ts, last_exit_attempt_ts, peak_observed
     FROM profit_lock_state
     WHERE tenant_id = %s AND broker_account_id = %s;
     """
@@ -146,6 +153,7 @@ class PostgresProfitLockBackend:
                 peak_total_pnl=float(row[2]),
                 last_update_ts=row[3],
                 last_exit_attempt_ts=row[4],
+                peak_observed=row[5] is True,
             )
         finally:
             conn.close()
@@ -164,6 +172,7 @@ class PostgresProfitLockBackend:
                     state.last_update_ts,
                     state.last_exit_attempt_ts,
                     datetime.now(timezone.utc),
+                    state.peak_observed,
                 ),
             )
         except Exception:
@@ -211,6 +220,39 @@ class ProfitLockManager:
     # Persist state to the backend (best-effort).
     def _persist(self, state: ProfitLockState) -> None:
         self._backend.save_state(state)
+
+    def handoff_blocker(
+        self, tenant_id: TenantId, broker_account_id: BrokerAccountId, *, target: float | None = None,
+    ) -> str | None:
+        """Read the account peak without evaluating a signal or resetting the floor."""
+        key = str(tenant_id), str(broker_account_id)
+        cached = self._states.get(key)
+        saved = self._backend.load_state(*key)
+        today = self._today()
+        if saved is not None:
+            try:
+                day = datetime.strptime(saved.last_reset_date, "%Y-%m-%d").date().isoformat()
+            except (TypeError, ValueError):
+                return "invalid_profit_lock_state"
+            if ((saved.tenant_id, saved.broker_account_id) != key or day > today
+                    or type(saved.peak_observed) is not bool
+                    or not math.isfinite(saved.peak_total_pnl) or saved.peak_total_pnl < 0
+                    or saved.target_reached != (saved.peak_total_pnl > 0)):
+                return "invalid_profit_lock_state"
+            if day == today and self._unverified_peak(saved, target):
+                return "unverified_profit_lock_peak"
+        if cached is not None and cached.last_reset_date == today:
+            if (saved is None or saved.last_reset_date != today
+                    or saved.target_reached != cached.target_reached
+                    or saved.peak_observed != cached.peak_observed
+                    or saved.peak_total_pnl != cached.peak_total_pnl):
+                return "profit_lock_state_mismatch"
+        return None
+
+    @staticmethod
+    def _unverified_peak(state: ProfitLockState, target: float | None, multiplier: float = 3.0) -> bool:
+        return bool(state.target_reached and not state.peak_observed and target and target > 0
+                    and state.peak_total_pnl > float(target) * multiplier)
 
     # Get or create the profit lock state for a tenant/account.
     def _get_state(
@@ -280,31 +322,20 @@ class ProfitLockManager:
                 target=target,
             )
 
-        # §88: Plausibility guard — if persisted peak_total_pnl is implausibly
-        # large relative to the daily target (e.g., caused by a prior SELL-fill
-        # cash-ledger spike before issue #86 was fixed), reset the lock state.
-        # This prevents stale contaminated state from blocking entries all day
-        # after a mid-day restart with a fresh process.
-        if (
-            state.target_reached
-            and target is not None
-            and float(target) > 0
-            and state.peak_total_pnl > float(target) * float(contamination_multiplier)
-        ):
+        if not math.isfinite(total_val) or not math.isfinite(state.peak_total_pnl):
+            raise ValueError("non-finite profit lock valuation")
+        # Preserve legacy evidence for reconciliation. Size alone cannot prove
+        # that a peak is invalid or justify an exit from an unverified peak.
+        if (self._unverified_peak(state, target, contamination_multiplier)
+                and total_val < state.peak_total_pnl):
             logger.warning(
-                "profit_lock.state_contaminated: tenant=%s account=%s peak_total_pnl=%.2f "
-                "exceeds plausible daily max=%.2f (target=%.2f x %.1f); resetting lock state. "
-                "This can occur when a prior SELL-fill booked the full option premium as PnL.",
-                str(tenant_id),
-                str(broker_account_id),
-                state.peak_total_pnl,
-                float(target) * float(contamination_multiplier),
-                float(target),
-                float(contamination_multiplier),
+                "profit_lock.unverified_peak: reconciliation required before using the legacy floor"
             )
-            state.target_reached = False
-            state.peak_total_pnl = 0.0
-            self._persist(state)
+            return ProfitLockDecision(
+                lock_active=True, lock_floor=None, peak_total_pnl=state.peak_total_pnl,
+                exit_required=False, exit_reason="unverified_profit_lock_peak",
+                signal_valid=signal_valid, target=target,
+            )
 
         if not state.target_reached and total_val >= float(target):
             state.target_reached = True
@@ -315,8 +346,9 @@ class ProfitLockManager:
         exit_reason: Optional[str] = None
 
         if state.target_reached:
-            if total_val > state.peak_total_pnl:
+            if total_val >= state.peak_total_pnl:
                 state.peak_total_pnl = total_val
+                state.peak_observed = True
 
             lock_floor = max(float(target), state.peak_total_pnl * (1.0 - giveback_pct))
 

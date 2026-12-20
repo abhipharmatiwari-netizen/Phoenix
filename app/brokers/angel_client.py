@@ -35,6 +35,7 @@ from app.brokers.positions_types import PositionsFetchResult, PositionsStatus
 from app.brokers.secrets import AngelSecrets
 from app.core import angel_login
 from app.core import order_client as core_order_client
+from app.core.execution_mode import guard_broker_write
 from app.core.feature_flags import load_stability_feature_flags
 from app.core.identifiers import BrokerAccountId, TenantId
 from app.core.logging_utils import log_event
@@ -1672,6 +1673,7 @@ class AngelBrokerClient(BrokerClient):
         symbol: Optional[str] = None,
         variety: Optional[str] = None,
     ) -> OrderResponse:
+        guard_broker_write()
         if self._order_client is None:
             await self.login()
         assert self._order_client is not None, "AngelBrokerClient not logged in"
@@ -1721,6 +1723,7 @@ class AngelBrokerClient(BrokerClient):
 
 
     async def place_order(self, request: OrderRequest) -> OrderResponse:
+        guard_broker_write(request.origin_execution_mode)
         assert self._order_client is not None, "AngelBrokerClient not logged in"
         duration = request.time_in_force.value
         product_type = request.product_type.value

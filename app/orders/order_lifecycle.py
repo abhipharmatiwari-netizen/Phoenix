@@ -23,6 +23,7 @@ from app.brokers.base import (
     OrderRequest, OrderResponse, OrderStatus, Position, ProductType, reported_order_fees,
 )
 from app.core.clock import IClock, SystemClock
+from app.core.execution_mode import mixed_shadow, process_trade_mode
 from app.core.feature_flags import load_stability_feature_flags
 from app.core.identifiers import (
     BrokerAccountId,
@@ -37,7 +38,7 @@ from app.core.position_state import InternalPosition, PositionState
 from app.data.bq_persister import insert_trade_record
 from app.data.state_store import StateStore
 from app.data.trade_records import build_trade_record_from_fill, trade_record_to_bq_row
-from app.orders.order_outbox import OrderSubmissionOutbox
+from app.orders.order_outbox import OrderSubmissionOutbox, PostgresOrderSubmissionOutbox
 from app.orders.order_state import (
     OrderLifecycleState,
     classify_broker_status,
@@ -73,6 +74,19 @@ _TERMINAL_NON_FILL_STATUSES = {
 _DEFAULT_PROCESSED_TTL_SECONDS = 7 * 24 * 60 * 60
 _DEFAULT_PROCESSED_MAX_ENTRIES = 20000
 _DEFAULT_RECENT_ENTRY_HINT_TTL_SECONDS = 10 * 60
+
+
+def _fill_mode_conflict(origin: Optional[str], report: object) -> bool:
+    reported = getattr(report, "execution_mode", None)
+    virtual = getattr(report, "virtual", None)
+    mode = origin or reported
+    return bool(
+        (origin and reported and origin != reported)
+        or (virtual is True and mode == "LIVE")
+        or (virtual is False and mode == "SHADOW")
+        or (mode and mode not in {"LIVE", "SHADOW", "PAPER"})
+        or (process_trade_mode() == "SHADOW" and (mode == "LIVE" or virtual is False))
+    )
 
 
 def _positive_float(value: object) -> Optional[float]:
@@ -130,12 +144,14 @@ class SubmissionContext:
     ownership_strategy_id: Optional[StrategyId] = None
     purpose: Optional[str] = None
     position_label: Optional[str] = None
+    execution_mode: Optional[str] = None
     strategy_context: Optional[Dict[str, Any]] = None
     submitted_at: Optional[datetime] = None
     observed_filled_qty: int = 0
     lifecycle_state: OrderLifecycleState = OrderLifecycleState.CREATED
     position_scope_key: Optional[str] = None
     position_id: Optional[str] = None
+    ownership_pending_acquired: bool = False
 
 
 class OrderLifecycleService:
@@ -180,6 +196,7 @@ class OrderLifecycleService:
         self.on_position_closed: Optional[Callable[[SubmissionContext], None]] = None
         self.on_order_activity: Optional[Callable[[BrokerAccountId], None]] = None
         self._entry_labels: dict[str, tuple[str, str]] = {}
+        self._virtual_entries: dict[str, str] = {}
         self._position_persist_interval_ticks = self._resolve_position_persist_interval()
         self._position_persist_tick_counter = 0
 
@@ -426,6 +443,7 @@ class OrderLifecycleService:
         response: OrderResponse,
         contract_key: Optional[ContractKey] = None,
         ownership_strategy_id: Optional[StrategyId] = None,
+        ownership_pending_acquired: bool = False,
     ) -> None:
         broker_order_id = str(response.broker_order_id or "").strip()
         if not broker_order_id:
@@ -434,7 +452,13 @@ class OrderLifecycleService:
         if self._is_processed(order_key):
             return
 
+        origin = order_req.origin_execution_mode
+        reported = getattr(response, "execution_mode", None)
         pending = self._contexts.get(order_key)
+        if (_fill_mode_conflict(origin, response)
+                or (pending and _fill_mode_conflict(pending.execution_mode, response))
+                or (pending and origin and pending.execution_mode and pending.execution_mode != origin)):
+            raise ValueError("order acknowledgement execution mode conflict")
         if pending is not None:
             # A repeated acknowledgement may also carry the terminal fill.
             self._process_response_fill(response, pending)
@@ -471,6 +495,8 @@ class OrderLifecycleService:
                 or (str(order_req.purpose) if order_req.purpose else None)
             ),
             position_label=str(order_req.position_label or "").strip() or None,
+            execution_mode=origin or reported or ("SHADOW" if getattr(response, "virtual", None) is True else None),
+            ownership_pending_acquired=ownership_pending_acquired,
             strategy_context=copy.deepcopy(order_req.strategy_context)
             if order_req.strategy_context
             else None,
@@ -706,6 +732,13 @@ class OrderLifecycleService:
                 last_evidence_at=r.get("last_evidence_at"),
                 last_reconciled_at=r.get("last_reconciled_at"),
             )
+            # Never infer virtual ownership from the current subscription,
+            # broker order ID prefix or the absence of a LIVE position.
+            if isinstance(self._submission_outbox, PostgresOrderSubmissionOutbox):
+                opening = self._submission_outbox.confirmed_virtual_entry(rec)
+                if opening is not None:
+                    self._entry_labels[rec.position_id] = opening
+                    self._virtual_entries[rec.position_id] = rec.opened_by_order_id
             self._position_records[scope_key] = rec
             loaded += 1
         logger.info(
@@ -1010,6 +1043,21 @@ class OrderLifecycleService:
         ctx.position_scope_key = scope
         return scope
 
+    def has_pending_account(self, account: BrokerAccountId) -> bool:
+        return any(ctx.broker_account_id == account for ctx in list(self._contexts.values()))
+
+    def is_virtual_entry(self, record: InternalPosition) -> bool:
+        return bool(record.opened_by_order_id) and (
+            self._virtual_entries.get(record.position_id) == record.opened_by_order_id
+        )
+
+    def virtual_entry_identity(self, record: InternalPosition) -> tuple[str, str, str] | None:
+        entry = self._entry_labels.get(record.position_id)
+        if not entry or not self.is_virtual_entry(record):
+            return None
+        label, symbol = entry
+        return record.opened_by_order_id, label, symbol
+
     def has_pending_position(self, scope_key: str) -> bool:
         """A flat snapshot can arrive before the corresponding order fill."""
         return any(
@@ -1025,12 +1073,17 @@ class OrderLifecycleService:
         if (record is None or record.position_id != prior.position_id
                 or record.position_state != PositionState.FLAT or record.net_qty):
             return
+        if self.has_pending_position(prior.ownership_key):
+            return
         entry = self._entry_labels.pop(prior.position_id, None)
+        virtual = self.is_virtual_entry(prior)
+        self._virtual_entries.pop(prior.position_id, None)
         if entry:
             label, symbol = entry
             position_flat_registry.notify(
                 label=label, reason="broker_flat_auto_recovery", symbol=symbol,
                 tenant_id=prior.tenant_id, broker_account_id=prior.account_id,
+                **({"virtual_order_id": prior.opened_by_order_id} if virtual else {}),
             )
 
     def trailing_basis(
@@ -1530,6 +1583,8 @@ class OrderLifecycleService:
 
         if ctx.position_label:
             self._entry_labels[record.position_id] = (ctx.position_label, ctx.symbol)
+        if ctx.execution_mode == "SHADOW" and record.opened_by_order_id == ctx.broker_order_id:
+            self._virtual_entries[record.position_id] = ctx.broker_order_id
         record.side = str(ctx.side or "").upper()
         record.filled_qty_open += abs(float(filled_qty))
         if record.avg_open_price <= 0:
@@ -1625,6 +1680,8 @@ class OrderLifecycleService:
                                 pos.get("product_type") or pos.get("producttype")
                             ),
                             entry_ts=pos.get("entry_ts") or pos.get("entryTs"),
+                            execution_mode=pos.get("execution_mode"),
+                            virtual=pos.get("virtual"),
                         )
                     )
                 continue
@@ -1643,6 +1700,8 @@ class OrderLifecycleService:
                     avg_price=float(avg_open_price or 0.0),
                     product_type=product_type,
                     entry_ts=entry_ts,
+                    execution_mode=ctx.execution_mode,
+                    virtual=ctx.execution_mode == "SHADOW" if ctx.execution_mode else None,
                 )
             )
         elif not matched_existing:
@@ -1656,6 +1715,17 @@ class OrderLifecycleService:
         if bool(details.get("pending_reconciliation")):
             return OrderLifecycleState.TIMEOUT
         return classify_broker_status(response.status)
+
+    def _release_submission_lock(self, ctx: SubmissionContext) -> None:
+        # An isolated virtual cover must never decrement a pre-existing
+        # pending count for the same contract in the real account.
+        if mixed_shadow(ctx.execution_mode) and not ctx.ownership_pending_acquired:
+            return
+        self._release_pending_lock(
+            tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+            strategy_id=ctx.ownership_strategy_id or ctx.strategy_id, contract_key=ctx.contract_key,
+        )
+        ctx.ownership_pending_acquired = False
 
     def _release_pending_lock(
         self,
@@ -1773,12 +1843,7 @@ class OrderLifecycleService:
                         reason=f"placement_terminal_non_fill_{lifecycle_state.value.lower()}",
                     )
                 self._drop_recent_entry_submission(order_key)
-                self._release_pending_lock(
-                    tenant_id=ctx.tenant_id,
-                    broker_account_id=ctx.broker_account_id,
-                    strategy_id=ctx.ownership_strategy_id or ctx.strategy_id,
-                    contract_key=ctx.contract_key,
-                )
+                self._release_submission_lock(ctx)
                 self._contexts.pop(order_key, None)
                 self._invalidate_account_snapshot_cache(ctx.broker_account_id)
             return
@@ -1823,6 +1888,9 @@ class OrderLifecycleService:
             return
         ctx = self._contexts.get(order_key)
         if ctx is None:
+            return
+        if _fill_mode_conflict(ctx.execution_mode, order):
+            logger.error("order_snapshot_execution_mode_conflict: retaining pending submission")
             return
         observed_state = classify_broker_status(order.status)
         observed_filled_qty = _positive_int(order.filled_quantity)
@@ -1897,14 +1965,10 @@ class OrderLifecycleService:
                     transition_source=transition_source,
                     terminal_status=str(order.status or ""),
                     lifecycle_state=observed_state,
+                    fees=_positive_float(getattr(order, "fees", None)) or 0.0,
                 )
                 return
-            self._release_pending_lock(
-                tenant_id=ctx.tenant_id,
-                broker_account_id=ctx.broker_account_id,
-                strategy_id=ctx.ownership_strategy_id or ctx.strategy_id,
-                contract_key=ctx.contract_key,
-            )
+            self._release_submission_lock(ctx)
             self._mark_outbox_terminal(
                 broker_account_id=ctx.broker_account_id,
                 broker_order_id=broker_order_id,
@@ -2025,6 +2089,7 @@ class OrderLifecycleService:
             transition_source=transition_source,
             terminal_status="FILLED",
             lifecycle_state=OrderLifecycleState.FILLED,
+            fees=_positive_float(getattr(order, "fees", None)) or 0.0,
         )
 
     def _emit_trade(
@@ -2118,7 +2183,9 @@ class OrderLifecycleService:
             mode=self._stability_flags.order_lifecycle_use_broker_snapshot,
         )
 
-        if self._position_ownership_store is not None:
+        if mixed_shadow(ctx.execution_mode):
+            self._release_submission_lock(ctx)
+        elif self._position_ownership_store is not None:
             ownership_strategy = ctx.ownership_strategy_id or ctx.strategy_id
             signed_qty = filled_qty if ctx.side == "BUY" else -filled_qty
             try:
@@ -2177,6 +2244,8 @@ class OrderLifecycleService:
             entry_time=None,
             exit_time=None,
         )
+        mode = ctx.execution_mode or process_trade_mode()
+        bq_row = None
         try:
             bq_row = trade_record_to_bq_row(record)
             if fill_realized_pnl is not None:
@@ -2202,11 +2271,13 @@ class OrderLifecycleService:
                         ledger_realized_pnl=ledger_realized_pnl,
                     )
             insert_id = f"{ctx.broker_account_id}:{broker_order_id}"
-            try:
-                insert_trade_record(bq_row, insert_id=insert_id)
-            except TypeError:
-                # Backward-compatible for tests/mocks that still expose single-arg callables.
-                insert_trade_record(bq_row)
+            # The legacy BigQuery ledger cannot distinguish virtual trades.
+            if mode != "SHADOW":
+                try:
+                    insert_trade_record(bq_row, insert_id=insert_id)
+                except TypeError:
+                    # Backward-compatible for tests/mocks that still expose single-arg callables.
+                    insert_trade_record(bq_row)
         except Exception:
             logger.exception(
                 "OrderLifecycleService: trade insert failed for broker_order_id=%s",
@@ -2220,17 +2291,17 @@ class OrderLifecycleService:
         # ON CONFLICT DO NOTHING handles duplicate fill notifications.
         try:
             from app.data.trade_store_postgres import insert_trade_postgres
-            pg_record = dict(bq_row)
-            pg_record.setdefault("execution_mode", "LIVE")
-            pg_record.setdefault("virtual", False)
-            insert_trade_postgres(pg_record)
+            if bq_row is not None:
+                pg_record = dict(bq_row)
+                pg_record.update(execution_mode=mode, virtual=mode == "SHADOW")
+                insert_trade_postgres(pg_record)
         except Exception:
             logger.exception(
                 "OrderLifecycleService: Postgres trade insert failed for broker_order_id=%s",
                 broker_order_id,
             )
 
-        if self._pnl_engine is not None:
+        if self._pnl_engine is not None and not mixed_shadow(mode):
             signed_qty = filled_qty if ctx.side == "BUY" else -filled_qty
             try:
                 self._pnl_engine.on_trade(

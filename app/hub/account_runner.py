@@ -25,6 +25,7 @@ from app.brokers.base import (
 from app.brokers.execution import ExecutionPort, create_execution_port
 from app.brokers.positions_types import PositionsFetchResult, PositionsStatus
 from app.core.feature_flags import load_stability_feature_flags
+from app.core.execution_mode import mixed_shadow
 from app.core.dashboard_bus import dashboard_bus
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.logging_utils import log_event
@@ -57,6 +58,7 @@ _OPEN_ORDER_STATUSES = {
 _TERMINAL_ORDER_STATUSES = {
     "COMPLETE",
     "COMPLETED",
+    "FILLED",
     "REJECTED",
     "FAILED",
     "ERROR",
@@ -105,10 +107,13 @@ class AccountRunner:
             broker_type=execution_broker_type,
         )
         self._state_store = state_store
-        self._pnl_engine = pnl_engine
-        self._position_ownership_store = position_ownership_store
-        self._external_fill_reconciler = external_fill_reconciler
-        self._position_authority_auto_recovery = position_authority_auto_recovery
+        # A virtual book in a LIVE process can supply recovery evidence, but
+        # must never mark the real account flat or import fills into its P&L.
+        isolated = mixed_shadow(runtime_mode)
+        self._pnl_engine = None if isolated else pnl_engine
+        self._position_ownership_store = None if isolated else position_ownership_store
+        self._external_fill_reconciler = None if self._shadow_mode else external_fill_reconciler
+        self._position_authority_auto_recovery = None if isolated else position_authority_auto_recovery
         self._poll_interval = max(1.0, float(poll_interval_seconds))
         self._shadow_heartbeat_interval_seconds = max(
             5.0,
@@ -133,6 +138,17 @@ class AccountRunner:
         self._broker_account_id: BrokerAccountId = broker_account.broker_account_id
 
         self._running: bool = False
+        self.mode_transition_reason: Optional[str] = None
+        self._transition_started = 0.0
+        self._destination_pending = False
+        self._verified_positions_at = 0.0
+        self._verified_orders_at = 0.0
+        self._transition_fills: set[tuple[str, int]] = set()
+        self._dispatch_lock = threading.Lock()
+        self._dispatches = 0
+        self._mode_finalizing = False
+        self._retired = False
+        self._hub_managed = False
         self._main_task: Optional[asyncio.Task[None]] = None
 
         self._last_balance: Optional[Balance] = None
@@ -154,6 +170,52 @@ class AccountRunner:
 
     def set_position_authority_auto_recovery(self, callback: Optional[Any]) -> None:
         self._position_authority_auto_recovery = callback
+
+    def bind_hub_execution(self) -> None:
+        self._hub_managed = True
+
+    def hold_for_mode_change(self, reason: str, *, destination: bool = False) -> None:
+        with self._dispatch_lock:
+            if self.mode_transition_reason is None:
+                self._destination_pending = destination
+                self._transition_started = time.monotonic()
+                self._transition_fills.clear()
+                self.request_post_trade_sync()
+            self.mode_transition_reason = reason
+
+    @property
+    def transition_snapshots_ready(self) -> bool:
+        return (self._transition_started > 0
+                and self._verified_positions_at >= self._transition_started
+                and self._verified_orders_at >= self._transition_started)
+
+    def reserve_mode_change(self) -> bool:
+        # Only reserve once flat evidence is complete. No lock is held over
+        # database I/O and the bridge cannot start a dispatch during commit.
+        with self._dispatch_lock:
+            if self._dispatches or self._mode_finalizing or not self.transition_snapshots_ready:
+                return False
+            self._mode_finalizing = True
+            return True
+
+    def finish_mode_check(self, *, retire: bool, committed: bool) -> None:
+        with self._dispatch_lock:
+            self._mode_finalizing = False
+            if not committed:
+                return
+            if retire:
+                self._retired = True
+            else:
+                self.mode_transition_reason = None
+                self._destination_pending = False
+                self._transition_started = 0.0
+
+    def _finish_dispatch(self) -> None:
+        with self._dispatch_lock:
+            self._dispatches -= 1
+            if self.mode_transition_reason:
+                self._transition_started = time.monotonic()
+                self.request_post_trade_sync()
 
     # ---------- Properties ----------
     # Return the tenant id for this runner.
@@ -435,6 +497,8 @@ class AccountRunner:
             if (not force) and (not backoff.can_attempt(now)):
                 return
             self._last_positions_sync_ts = time.monotonic()
+            started = self._last_positions_sync_ts
+            self._verified_positions_at = 0.0
             result = await self._broker_client.get_positions()
 
         if not isinstance(result, PositionsFetchResult):
@@ -453,7 +517,10 @@ class AccountRunner:
                 )
             except Exception:
                 previous_positions_status = {}
+            if self.mode_transition_reason and not isinstance(result.positions, (list, tuple)):
+                return
             positions = result.positions or []
+            ownership_ok = True
             self._last_positions = positions
             self._state_store.set_positions(self._broker_account_id, positions)
             if self._position_ownership_store is not None:
@@ -486,6 +553,7 @@ class AccountRunner:
                                 parse_errors=reconcile_result.parse_errors,
                             )
                 except Exception as exc:
+                    ownership_ok = False
                     logger.warning(
                         "AccountRunner ownership reconcile failed for %s: %s",
                         self.broker_account_id,
@@ -499,6 +567,7 @@ class AccountRunner:
                         previous_positions_status,
                     )
                 except Exception as exc:
+                    ownership_ok = False
                     logger.warning(
                         "AccountRunner PnL sync failed for %s: %s",
                         self.broker_account_id,
@@ -513,6 +582,8 @@ class AccountRunner:
                 blocked_ts=None,
                 retry_after_seconds=None,
             )
+            if ownership_ok:
+                self._verified_positions_at = started
             return
 
         if result.status == PositionsStatus.BLOCKED:
@@ -629,8 +700,8 @@ class AccountRunner:
         account_gross_exposure = 0.0
         per_strategy_marks: dict[StrategyId, tuple[float, float]] = {}
         get_owner = getattr(self._position_ownership_store, "get_owner", None)
-        _live_mode = str(os.getenv("TRADE_MODE", "PAPER") or "PAPER").strip().upper() == "LIVE"
-        _synthetic_mark_count = 0
+        as_of = datetime.now(timezone.utc)
+        unavailable_marks = 0
 
         for pos in positions or []:
             qty = int(getattr(pos, "quantity", 0) or 0)
@@ -638,31 +709,17 @@ class AccountRunner:
                 continue
             symbol = str(getattr(pos, "symbol", "") or "").strip()
             avg_price = float(getattr(pos, "avg_price", 0.0) or 0.0)
-            ltp = dashboard_bus.get_last_price(symbol) if symbol else None
-            if ltp is None and symbol:
-                ltp = dashboard_bus.get_last_price_for_instrument(symbol=symbol)
-
-            # §94: In LIVE mode, do NOT use avg_price as a synthetic mark.
-            # Using avg_price when ltp is None produces unrealized_pnl=0 which
-            # makes a losing position appear flat and misleads risk/PnL decisions.
-            # Skip the PnL contribution for positions without a live mark; use
-            # avg_price only for gross_exposure (conservative capital accounting).
-            if ltp is None:
-                _synthetic_mark_count += 1
-                if _live_mode:
-                    logger.warning(
-                        "mark.unavailable: no live LTP for symbol=%s qty=%d "
-                        "broker_account=%s — skipping unrealized PnL contribution "
-                        "for this position in LIVE mode",
-                        symbol, qty, self._broker_account_id,
-                    )
-                    gross_exposure = abs(avg_price * qty)
-                    account_gross_exposure += gross_exposure
-                    continue  # skip PnL — we cannot compute it correctly
-                # Non-LIVE: retain legacy avg_price fallback behaviour.
-                mark = avg_price
-            else:
-                mark = float(ltp)
+            mark, source = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=as_of)
+            if mark is None:
+                unavailable_marks += 1
+                logger.warning(
+                    "mark.unavailable: symbol=%s qty=%d mode=%s reason=%s",
+                    symbol, qty, self.runtime_mode, source,
+                )
+                # Preserve an exposure estimate, but flag the entire account
+                # snapshot unavailable rather than publishing a partial total.
+                account_gross_exposure += abs(avg_price * qty)
+                continue
 
             gross_exposure = abs(mark * qty)
             unrealized_pnl = (mark - avg_price) * qty
@@ -716,7 +773,7 @@ class AccountRunner:
 
         if self._positions_are_flat(positions):
             _sync_source = "broker_sync_flat"
-        elif _synthetic_mark_count > 0:
+        elif unavailable_marks:
             _sync_source = "broker_sync_stale_mark"
         else:
             _sync_source = "broker_sync"
@@ -726,7 +783,7 @@ class AccountRunner:
             account_unrealized_pnl=account_unrealized_pnl,
             account_gross_exposure=account_gross_exposure,
             per_strategy_marks=per_strategy_marks,
-            as_of=datetime.now(timezone.utc),
+            as_of=as_of,
             source=_sync_source,
         )
 
@@ -739,7 +796,25 @@ class AccountRunner:
                 if now - self._last_orders_sync_ts < interval:
                     return
             self._last_orders_sync_ts = time.monotonic()
+            started = self._last_orders_sync_ts
+            self._verified_orders_at = 0.0
             orders = await self._broker_client.get_orders()
+            # The Angel cooldown path can return an earlier cached book.
+            if self.mode_transition_reason:
+                if (not isinstance(orders, list)
+                        or getattr(self._broker_client, "_order_cache_time", started) < started):
+                    return
+                # A fill first seen in this poll can invalidate an earlier flat
+                # position book. Require a subsequent position read before release.
+                fills = {
+                    (row.order_id, int(row.filled_quantity or 0)) for row in orders
+                    if getattr(row, "filled_quantity", 0)
+                    or str(row.status).upper() in {"COMPLETE", "FILLED", "PARTIALLY_FILLED"}
+                }
+                if fills != self._transition_fills:
+                    self._transition_fills = fills
+                    self._verified_positions_at = 0.0
+                    self.request_post_trade_sync()
             self._last_orders = orders
             self._last_orders_sync_ts = time.monotonic()
             self._state_store.set_order_snapshot(self._broker_account_id, orders)
@@ -779,7 +854,14 @@ class AccountRunner:
                         self.broker_account_id,
                         exc,
                     )
-            await self._auto_recover_position_authority_if_broker_flat()
+                    if self.mode_transition_reason:
+                        return
+            self._verified_orders_at = started
+            if not self.mode_transition_reason or (
+                not self._destination_pending and self.transition_snapshots_ready
+                and self.runtime_mode == "LIVE"
+            ):
+                await self._auto_recover_position_authority_if_broker_flat()
         except Exception as exc:
             logger.warning(
                 "AccountRunner orders sync failed for %s: %s",
@@ -823,6 +905,11 @@ class AccountRunner:
         }
 
         orders: list[Any] = []
+        if self._hub_managed:
+            from app.hub.mode_transition import adapter_error
+            if self._retired or not self.is_running or adapter_error(self):
+                logger.error("ACCOUNT_CANCEL_BLOCKED reason=unverified_runner")
+                return {"attempted": 0, "cancelled": 0, "failed": 0, "unsupported": 0, "skipped": 1}
         if refresh:
             try:
                 orders = list(await self._broker_client.get_orders())
@@ -835,7 +922,7 @@ class AccountRunner:
                     exc,
                 )
 
-        if not orders:
+        if not orders and not self.mode_transition_reason:
             orders = list(self._state_store.get_orders(self._broker_account_id) or [])
 
         attempted = 0
@@ -850,6 +937,15 @@ class AccountRunner:
             if not oid or oid in seen_ids:
                 continue
             seen_ids.add(oid)
+            if self._hub_managed:
+                tagged_mode = _field(order, "execution_mode")
+                virtual = _field(order, "virtual")
+                if (self._retired or adapter_error(self)
+                        or (tagged_mode and tagged_mode != self.runtime_mode)
+                        or (self._shadow_mode and virtual is not True)
+                        or (self.runtime_mode == "LIVE" and virtual is not None and virtual is not False)):
+                    skipped += 1
+                    continue
 
             status = str(_field(order, "status", "") or "").strip().upper()
             if target_statuses and status and status not in target_statuses:
@@ -869,6 +965,11 @@ class AccountRunner:
 
             symbol = str(_field(order, "symbol", "") or "").strip() or None
             variety = str(_field(order, "variety", "") or "").strip().upper() or "NORMAL"
+            with self._dispatch_lock:
+                if self._retired or self._mode_finalizing:
+                    skipped += 1
+                    continue
+                self._dispatches += 1
             attempted += 1
             try:
                 cancel_fn = getattr(self._broker_client, "cancel_order", None)
@@ -886,6 +987,8 @@ class AccountRunner:
                     exc,
                 )
                 continue
+            finally:
+                self._finish_dispatch()
 
             resp_status = str(getattr(resp, "status", "") or "").strip().upper()
             if resp_status in {"CANCELLED", "CANCELED", "SUCCESS", "OK"}:
@@ -937,9 +1040,31 @@ class AccountRunner:
         sequence. This method does not perform risk/capital checks itself;
         those are handled by OrderRouter.
         """
-        response = await self._execution_port.place(order)
-        self._state_store.set_last_order_response(self._broker_account_id, response)
-        return response
+        with self._dispatch_lock:
+            if self._hub_managed:
+                from app.hub.mode_transition import adapter_error
+                error = adapter_error(self)
+                if self._retired or not self.is_running:
+                    error = "inactive_account_runner"
+                elif self._mode_finalizing:
+                    error = "mode_transition_pending"
+                elif order.origin_execution_mode and order.origin_execution_mode != self.runtime_mode:
+                    error = "execution_mode_conflict"
+                elif self.mode_transition_reason and not order.is_exit_order:
+                    error = "mode_transition_pending"
+                elif self._destination_pending and self._verified_positions_at < self._transition_started:
+                    error = "destination_position_unverified"
+                if error:
+                    return OrderResponse(broker_order_id="", status="REJECTED", message=error)
+            self._dispatches += 1
+        try:
+            response = await self._execution_port.place(order)
+            if self._hub_managed and response.execution_mode is None:
+                response.execution_mode = self.runtime_mode
+            self._state_store.set_last_order_response(self._broker_account_id, response)
+            return response
+        finally:
+            self._finish_dispatch()
 
     def _maybe_emit_shadow_heartbeat(self, now: float) -> None:
         if not self._shadow_mode:
@@ -951,30 +1076,39 @@ class AccountRunner:
         positions = list(self._state_store.get_positions(self._broker_account_id) or [])
         gross_exposure = 0.0
         unrealized_pnl = 0.0
+        as_of = datetime.now(timezone.utc)
+        unavailable_marks = 0
         for pos in positions:
             qty = int(getattr(pos, "quantity", 0) or 0)
             if qty == 0:
                 continue
             avg_price = float(getattr(pos, "avg_price", 0.0) or 0.0)
             symbol = str(getattr(pos, "symbol", "") or "").strip()
-            ltp = dashboard_bus.get_last_price(symbol) if symbol else None
-            mark = float(ltp if ltp is not None else avg_price)
+            mark, _ = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=as_of)
+            if mark is None:
+                unavailable_marks += 1
+                gross_exposure += abs(avg_price * qty)
+                continue
             gross_exposure += abs(mark * qty)
             unrealized_pnl += (mark - avg_price) * qty
 
         metrics_getter = getattr(self._broker_client, "shadow_metrics_snapshot", None)
         metrics = metrics_getter() if callable(metrics_getter) else {}
         logger.info(
-            "SHADOW_HEARTBEAT tenant_id=%s broker_account_id=%s execution_mode=SHADOW broker_call_blocked=true positions=%d gross_exposure=%.2f unrealized_pnl=%.2f net_realized_pnl=%.2f orders_submitted=%s orders_filled=%s orders_rejected=%s",
+            "SHADOW_HEARTBEAT tenant_id=%s broker_account_id=%s execution_mode=SHADOW "
+            "broker_call_blocked=true positions=%d gross_exposure=%.2f unrealized_pnl=%s "
+            "net_realized_pnl=%.2f orders_submitted=%s orders_filled=%s orders_rejected=%s "
+            "unavailable_marks=%d",
             self.tenant_id,
             self.broker_account_id,
             len([p for p in positions if int(getattr(p, 'quantity', 0) or 0) != 0]),
             gross_exposure,
-            unrealized_pnl,
+            "unavailable" if unavailable_marks else f"{unrealized_pnl:.2f}",
             float(metrics.get("net_realized_pnl", 0.0) or 0.0),
             metrics.get("orders_submitted", 0),
             metrics.get("orders_filled", 0),
             metrics.get("orders_rejected", 0),
+            unavailable_marks,
         )
 
     def _log_shadow_summary(self, *, reason: str) -> None:

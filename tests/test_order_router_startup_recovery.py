@@ -26,6 +26,8 @@ class _FakeStateStore:
 
 
 class _FakeRunner:
+    runtime_mode = "PAPER"
+
     def __init__(self, response: OrderResponse | None = None):
         self.is_running = True
         self.response = response or OrderResponse(
@@ -119,8 +121,16 @@ def _order_request(*, purpose: OrderPurpose | None = None) -> OrderRequest:
     )
 
 
-def _record(*, tenant_id: str, broker_account_id: str, strategy_id: str, submission_key: str, status: str) -> OrderOutboxRecord:
+def _record(
+    *, tenant_id: str, broker_account_id: str, strategy_id: str,
+    submission_key: str, status: str, legacy: bool,
+) -> OrderOutboxRecord:
     now = datetime.now(timezone.utc)
+    request = _serialize_order_request(_order_request(purpose=OrderPurpose.ENTRY))
+    if legacy:
+        request.pop("origin_execution_mode")
+    else:
+        request["origin_execution_mode"] = "PAPER"
     return OrderOutboxRecord(
         tenant_id=tenant_id,
         broker_account_id=broker_account_id,
@@ -128,7 +138,7 @@ def _record(*, tenant_id: str, broker_account_id: str, strategy_id: str, submiss
         submission_key=submission_key,
         hub_order_id=f"hub-{submission_key}",
         status=status,
-        order_request=_serialize_order_request(_order_request(purpose=OrderPurpose.ENTRY)),
+        order_request=request,
         created_at=now,
         updated_at=now,
         broker_order_id=f"broker-{submission_key}" if status == "ACKED" else None,
@@ -145,7 +155,9 @@ def _record(*, tenant_id: str, broker_account_id: str, strategy_id: str, submiss
 
 
 @pytest.mark.asyncio
-async def test_recover_submission_outbox_logs_rich_summary():
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_recover_submission_outbox_logs_rich_summary(monkeypatch, legacy):
+    monkeypatch.setenv("TRADE_MODE", "PAPER")
     outbox = _FakeOutbox(
         [
             _record(
@@ -154,6 +166,7 @@ async def test_recover_submission_outbox_logs_rich_summary():
                 strategy_id="strategy-a",
                 submission_key="pending-1",
                 status="PENDING",
+                legacy=legacy,
             ),
             _record(
                 tenant_id="tenant-1",
@@ -161,6 +174,7 @@ async def test_recover_submission_outbox_logs_rich_summary():
                 strategy_id="strategy-b",
                 submission_key="acked-1",
                 status="ACKED",
+                legacy=legacy,
             ),
         ]
     )
@@ -188,6 +202,11 @@ async def test_recover_submission_outbox_logs_rich_summary():
     summary = await router.recover_submission_outbox()
 
     assert summary["scanned"] == 2
+    if legacy:
+        assert summary["deferred"] == summary["unresolved_active"] == 2
+        assert summary["rehydrated"] == summary["replayed"] == 0
+        assert hub.get_runner("A1").calls == hub.get_runner("A2").calls == 0
+        return
     assert summary["rehydrated"] == 1
     assert summary["replayed"] == 1
     assert summary["adopted"] == 0

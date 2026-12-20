@@ -334,6 +334,16 @@ class SimulatedExecutionAdapter(BrokerExecutionAdapter):
 class ShadowExecutionAdapter(BrokerExecutionAdapter):
     """Execution adapter for shadow broker client."""
 
+    @staticmethod
+    def _is_retryable_response(action: str, response: OrderResponse) -> bool:
+        # "unavailable" in a missing-quote rejection is a definitive local
+        # decision. Retrying on a later tick could execute a rejected signal.
+        if (response.status == "REJECTED" and response.virtual is True
+                and response.execution_mode == "SHADOW"
+                and (response.details or {}).get("reason") == "ltp_unavailable"):
+            return False
+        return BrokerExecutionAdapter._is_retryable_response(action, response)
+
 
 def create_execution_port(
     *, broker_client: BrokerClient, broker_type: Optional[str] = None

@@ -105,12 +105,13 @@ class RiskEngine:
         reason: str,
         is_exit_order: bool,
         is_risk_reducing: bool,
+        incomplete_valuation: bool = False,
     ) -> tuple[bool, str]:
         order_kind = "exit" if is_exit_order else ("adjust" if is_risk_reducing else "entry")
         strict_fail_closed = bool(
             getattr(settings, "risk_fail_closed_on_missing_pnl", False)
         )
-        if strict_fail_closed:
+        if strict_fail_closed or incomplete_valuation:
             allowed = bool(is_exit_order or is_risk_reducing)
             resolved_reason = (
                 "missing_pnl_fail_closed_exit_allowed"
@@ -125,8 +126,8 @@ class RiskEngine:
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
                 strategy_id=strategy_id,
-                realized_pnl=0.0,
-                unrealized_pnl=0.0,
+                realized_pnl=None,
+                unrealized_pnl=None,
                 max_daily_loss=float(max_daily_loss or 0.0),
                 allowed=allowed,
                 reason=resolved_reason,
@@ -233,8 +234,8 @@ class RiskEngine:
         guard_total_value: Optional[float] = None
         if guard_snapshot is not None:
             guard_realized_value = float(guard_snapshot.daily_realized_pnl)
-            guard_unrealized_value = float(guard_snapshot.unrealized_pnl)
-            guard_total_value = float(guard_snapshot.daily_total_pnl)
+            guard_unrealized_value = guard_snapshot.unrealized_pnl
+            guard_total_value = guard_snapshot.daily_total_pnl
             guard_limit = float(max_daily_loss or guard_snapshot.max_daily_loss or 0.0)
             if bool(guard_snapshot.kill_switch_activated):
                 reason = "kill_switch_active"
@@ -247,12 +248,21 @@ class RiskEngine:
                     broker_account_id=broker_account_id,
                     strategy_id=strategy_id,
                     realized_pnl=guard_realized_value,
-                    unrealized_pnl=float(guard_unrealized_value or 0.0),
+                    unrealized_pnl=guard_unrealized_value,
                     max_daily_loss=guard_limit,
                     allowed=False,
                     reason=reason,
                 )
                 return False, reason
+            if include_unrealized and guard_total_value is None:
+                # An open position explicitly lacks a valid mark. A previous
+                # P&L snapshot cannot establish that a new entry is safe.
+                return self._missing_pnl_decision(
+                    settings=settings, tenant_id=tenant_id, broker_account_id=broker_account_id,
+                    strategy_id=strategy_id, max_daily_loss=guard_limit,
+                    reason="open_position_mark_unavailable", is_exit_order=is_exit_order,
+                    is_risk_reducing=is_risk_reducing, incomplete_valuation=True,
+                )
 
         realized = None
         total = None

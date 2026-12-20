@@ -39,6 +39,8 @@ from zoneinfo import ZoneInfo
 
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.core.clock import IClock, SystemClock
+from app.core.execution_mode import process_trade_mode
+from app.core.quote_freshness import threshold_for_class
 from app.config.settings import get_settings
 from app.pnl.types import (
     OpenPositionBasis,
@@ -216,6 +218,25 @@ class PnLEngine:
         self._state_store.upsert_snapshot(snapshot)
         return True
 
+    def flat_handoff_blocker(self, tenant_id: TenantId, broker_account_id: BrokerAccountId) -> str | None:
+        """Inspect persisted marks and fill basis without revaluing or resetting them."""
+        rows = self._state_store.list_account_snapshots(
+            tenant_id=tenant_id, broker_account_id=broker_account_id,
+        )
+        today = self._today()
+        account_seen = False
+        for snap in rows:
+            if (snap.key.tenant_id != tenant_id or snap.key.broker_account_id != broker_account_id
+                    or snap.session_date != today or snap.freshness_source != "broker_sync_flat"):
+                return "unverified_account_pnl"
+            if not all(math.isfinite(value) for value in (snap.realized_pnl, snap.cash_flow)):
+                return "invalid_account_pnl"
+            if snap.unrealized_pnl != 0 or snap.gross_exposure != 0 or snap.open_positions:
+                return "unsettled_account_pnl"
+            if snap.key.strategy_id == ACCOUNT_BOOTSTRAP_STRATEGY_ID:
+                account_seen = True
+        return None if account_seen else "unverified_account_pnl"
+
     def get_session_realized_pnl(
         self,
         *,
@@ -231,6 +252,9 @@ class PnLEngine:
         Persist a PnL snapshot to BigQuery.
         This is called whenever a snapshot is modified to ensure real-time data.
         """
+        # This legacy reporting sink has no execution-mode dimension.
+        if process_trade_mode() == "SHADOW":
+            return
         try:
             now = self._clock.now_utc()
             record: dict[str, Any] = {
@@ -874,20 +898,7 @@ class PnLEngine:
         Falls back to PNL_FRESHNESS_THRESHOLD_SECONDS (default: 300) for
         unknown instrument classes.
         """
-        cls = str(instrument_class or "").strip().upper()
-        if cls in ("OPTIONS", "OPTION", "OPT", "CE", "PE"):
-            return float(os.environ.get(
-                "QUOTE_FRESHNESS_THRESHOLD_OPTIONS_SECONDS", "120"
-            ))
-        if cls in ("FUTURES", "FUTURE", "FUT"):
-            return float(os.environ.get(
-                "QUOTE_FRESHNESS_THRESHOLD_FUTURES_SECONDS", "60"
-            ))
-        if cls in ("EQUITY", "EQ", "CASH"):
-            return float(os.environ.get(
-                "QUOTE_FRESHNESS_THRESHOLD_EQUITY_SECONDS", "300"
-            ))
-        return float(os.environ.get("PNL_FRESHNESS_THRESHOLD_SECONDS", "300"))
+        return threshold_for_class(instrument_class)
 
 
 __all__ = ["PnLEngine", "TradeOpenEvent", "TradeCloseEvent"]

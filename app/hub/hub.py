@@ -11,10 +11,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Set
 from app.brokers.factory import create_broker_client
 from app.config.settings import get_settings
+from app.core.execution_mode import process_trade_mode, shadow_mode_conflict
 from app.core.identifiers import BrokerAccountId
 from app.core.logging_utils import log_event
 from app.data.state_store import StateStore
 from app.hub.account_runner import AccountRunner
+from app.hub.mode_checkpoint import ModeCheckpoint, ModeEvidenceChanged, PostgresModeCheckpoints
+from app.hub.mode_transition import adapter_error, snapshot_blocker
 from app.orders.position_ownership import PositionOwnershipStore
 from app.pnl.pnl_engine import PnLEngine
 from app.tenants.firestore_client import (
@@ -76,6 +79,7 @@ class Hub:
         position_ownership_store: Optional[PositionOwnershipStore] = None,
         external_fill_reconciler: Optional[Any] = None,
         position_authority_auto_recovery: Optional[Any] = None,
+        mode_checkpoints: Optional[PostgresModeCheckpoints] = None,
     ) -> None:
         self._settings = get_settings()
         self._reconcile_verbose = bool(
@@ -98,6 +102,109 @@ class Hub:
         self._subscription_watchdog_failures: int = 0
         self._subscription_watchdog_next_ts: float = 0.0
         self._disabled_reconcile_reason_by_account: Dict[BrokerAccountId, str] = {}
+        self._mode_holds: dict[BrokerAccountId, str] = {}
+        self._inactive_modes: dict[BrokerAccountId, str] = {}
+        self._mode_checkpoints = mode_checkpoints
+        self._checkpoints: dict[BrokerAccountId, ModeCheckpoint] = {}
+        self._mode_check = None
+
+    @property
+    def mode_transition_blocks(self) -> dict[BrokerAccountId, str]:
+        return self._mode_holds.copy()
+
+    def set_mode_check(self, check) -> None:
+        self._mode_check = check
+
+    def _hold_mode(self, account_id, reason: str) -> None:
+        runner = self.get_runner(account_id)
+        if runner is not None:
+            runner.hold_for_mode_change(reason)
+        if self._mode_holds.get(account_id) != reason:
+            logger.warning("MODE_TRANSITION_HELD account=%s reason=%s", account_id, reason)
+        self._mode_holds[account_id] = reason
+
+    async def _restore_mode(self, tenant, account, requested: str) -> bool:
+        if self._mode_checkpoints is None or requested == "PAPER":
+            return True
+        try:
+            saved = await asyncio.to_thread(
+                self._mode_checkpoints.restore, tenant, account, requested,
+            )
+        except Exception as exc:
+            logger.error("MODE_CHECKPOINT_READ_FAILED error_type=%s", type(exc).__name__)
+            self._hold_mode(account, "mode_checkpoint_unavailable")
+            return False
+        self._checkpoints[account] = saved
+        if saved.mode != requested:
+            # Never instantiate a real client on a SHADOW subscription or
+            # silently use a virtual client for a LIVE subscription.
+            self._hold_mode(account, "prior_runner_evidence_missing")
+            return False
+        if saved.phase != "ACTIVE":
+            self._hold_mode(account, "restart_verification_pending")
+        return True
+
+    async def _save_mode(self, account, mode: str, phase: str, *, blocker=None) -> None:
+        if self._mode_checkpoints is None:
+            return
+        self._checkpoints[account] = await asyncio.to_thread(
+            self._mode_checkpoints.advance, self._checkpoints[account], mode, phase, blocker=blocker,
+        )
+
+    async def _check_mode_change(self, runner: AccountRunner, *, requested: str) -> bool:
+        account = runner.broker_account_id
+        replace = runner.runtime_mode != requested
+        if account not in self._mode_holds:
+            self._hold_mode(account, "mode_change_requested")
+        leaving_shadow = replace and runner.runtime_mode == "SHADOW"
+        try:
+            saved = self._checkpoints.get(account)
+            if saved and replace and saved.phase != "DRAINING":
+                await self._save_mode(account, runner.runtime_mode, "DRAINING")
+            reason = snapshot_blocker(runner, leaving_shadow=leaving_shadow)
+            if not reason:
+                if self._mode_check is None:
+                    reason = "mode_checker_unavailable"
+                else:
+                    reason = await asyncio.to_thread(
+                        self._mode_check, runner, leaving_shadow=leaving_shadow,
+                    )
+                    # Broker polling and bridge submissions can continue during storage reads.
+                    reason = reason or adapter_error(runner) or snapshot_blocker(
+                        runner, leaving_shadow=leaving_shadow,
+                    )
+        except Exception as exc:
+            logger.error("MODE_TRANSITION_CHECK_FAILED error_type=%s", type(exc).__name__)
+            reason = "mode_evidence_unavailable"
+        if reason or not runner.reserve_mode_change():
+            self._hold_mode(account, reason or "order_dispatch_in_progress")
+            return False
+        committed = False
+        try:
+            # The broker keeps polling while PostgreSQL obtains its row lock.
+            # Roll back if that newer evidence invalidates the flat snapshot.
+            await self._save_mode(
+                account, requested, "VERIFYING" if replace else "ACTIVE",
+                blocker=lambda: adapter_error(runner) or snapshot_blocker(
+                    runner, leaving_shadow=leaving_shadow,
+                ),
+            )
+            committed = True
+        except ModeEvidenceChanged as exc:
+            self._hold_mode(account, str(exc))
+            return False
+        except Exception as exc:
+            logger.error("MODE_CHECKPOINT_WRITE_FAILED error_type=%s", type(exc).__name__)
+            self._hold_mode(account, "mode_checkpoint_unavailable")
+            return False
+        finally:
+            runner.finish_mode_check(retire=replace, committed=committed)
+        if replace:
+            self._hold_mode(account, "awaiting_destination_runner")
+        else:
+            self._mode_holds.pop(account, None)
+            logger.info("MODE_TRANSITION_VERIFIED account=%s mode=%s", account, runner.runtime_mode)
+        return True
 
     # Expose the shared state store.
     @property
@@ -430,6 +537,28 @@ class Hub:
             active_sub = pick_active_subscription(subscriptions)
             mode = compute_account_runtime_mode(account, active_sub)
 
+            process = process_trade_mode()
+            if (mode == "LIVE" and process != "LIVE") or (mode == "PAPER" and process == "LIVE"):
+                desired_ids.add(account.broker_account_id)
+                self._hold_mode(account.broker_account_id, "execution_process_conflict")
+                continue
+            if active_sub and active_sub.tenant_id != account.tenant_id:
+                desired_ids.add(account.broker_account_id)
+                self._hold_mode(account.broker_account_id, "subscription_tenant_conflict")
+                continue
+            if mode != "DISABLED" and shadow_mode_conflict(mode):
+                desired_ids.add(account.broker_account_id)
+                self._hold_mode(account.broker_account_id, "shadow_mode_conflict")
+                self._log_disabled_reconcile(
+                    account.broker_account_id,
+                    "shadow_mode_conflict",
+                    logging.ERROR,
+                    "[RECONCILE] SHADOW process blocked %s runner for account %s",
+                    mode,
+                    account.broker_account_id,
+                )
+                continue
+
             if mode == "DISABLED":
                 # Provide UNAMBIGUOUS diagnostics - only one reason
                 if not account.enabled:
@@ -503,6 +632,14 @@ class Hub:
 
             runner = self._account_runners.get(broker_account_id)
             if runner is None:
+                previous = self._inactive_modes.get(broker_account_id)
+                if previous and previous != mode:
+                    # A subscription gap cannot establish that the previous
+                    # broker is flat. Restore the prior mode for reconciliation.
+                    self._hold_mode(broker_account_id, "prior_runner_evidence_missing")
+                    continue
+                if not await self._restore_mode(account.tenant_id, broker_account_id, mode):
+                    continue
                 broker_client = create_broker_client(
                     account=account,
                     runtime_mode=mode,
@@ -521,6 +658,14 @@ class Hub:
                     ),
                 )
                 self._account_runners[broker_account_id] = runner
+                self._inactive_modes.pop(broker_account_id, None)
+                runner.bind_hub_execution()
+                if broker_account_id in self._mode_holds:
+                    runner.hold_for_mode_change("awaiting_destination_snapshots", destination=True)
+                error = adapter_error(runner)
+                if error:
+                    self._hold_mode(broker_account_id, error)
+                    continue
                 if self._reconcile_verbose:
                     logger.info(
                         "[RECONCILE] ✅ Runner CREATED: %s@%s (%s mode)",
@@ -529,36 +674,17 @@ class Hub:
                         mode,
                     )
             else:
-                # §104: Detect runtime mode changes on existing runners.
-                # A runner created in PAPER mode must not silently continue
-                # when the control plane promotes the account to LIVE, or vice
-                # versa — the broker client and risk profile would be wrong.
-                existing_mode = getattr(runner, "_runtime_mode", None) or getattr(
-                    runner, "runtime_mode", None
-                )
-                if existing_mode is not None and str(existing_mode).upper() != mode.upper():
-                    logger.error(
-                        "[RECONCILE] runtime_mode_mismatch: runner %s@%s was created "
-                        "in mode=%s but control-plane now says mode=%s. "
-                        "Stopping stale runner — it will be recreated on next reconcile.",
-                        broker_account_id,
-                        tenant.tenant_id,
-                        existing_mode,
-                        mode,
-                    )
-                    try:
-                        await runner.stop()
-                    except Exception as _stop_exc:
-                        logger.warning(
-                            "[RECONCILE] Failed to stop stale mode runner %s: %s",
-                            broker_account_id,
-                            _stop_exc,
-                        )
-                    # Remove so next reconcile recreates with correct mode.
-                    self._account_runners.pop(broker_account_id, None)
-                    # Do NOT proceed to start — the next reconcile iteration
-                    # will re-enter the runner-is-None branch and create fresh.
+                error = adapter_error(runner)
+                if error or runner.tenant_id != account.tenant_id:
+                    self._hold_mode(broker_account_id, error or "runner_tenant_conflict")
                     continue
+                replace = runner.runtime_mode != mode
+                if replace or broker_account_id in self._mode_holds:
+                    verified = await self._check_mode_change(runner, requested=mode)
+                    if replace and verified:
+                        await self._stop_runner(broker_account_id)
+                        self._account_runners.pop(broker_account_id, None)
+                        continue
                 if self._reconcile_verbose:
                     logger.info(
                         "[RECONCILE] ℹ️ Runner EXISTS: %s@%s (%s mode, running=%s)",
@@ -568,12 +694,15 @@ class Hub:
                         runner.is_running,
                     )
 
-            if self._running and not runner.is_running:
+            task = self._runner_tasks.get(broker_account_id)
+            if self._running and not runner.is_running and (task is None or task.done()):
                 await self._start_runner(broker_account_id, runner)
 
         existing_ids = set(self._account_runners.keys())
         obsolete_ids = existing_ids - desired_ids
         for broker_account_id in obsolete_ids:
+            self._inactive_modes[broker_account_id] = self._account_runners[broker_account_id].runtime_mode
+            self._mode_holds.pop(broker_account_id, None)
             if self._reconcile_verbose:
                 logger.info(
                     "[RECONCILE] ❌ Stopping runner for %s (no longer active)",

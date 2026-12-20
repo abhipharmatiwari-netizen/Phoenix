@@ -1,8 +1,10 @@
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from app.brokers.base import Position, ProductType
 from app.brokers.positions_types import PositionsFetchResult, PositionsStatus
+from app.core.dashboard_bus import DashboardBus
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.state_store import StateStore
 from app.hub.account_runner import (
@@ -246,10 +248,9 @@ def test_sync_positions_refreshes_pnl_from_broker_positions(monkeypatch):
         ),
         get_owner=lambda **_kwargs: "ema20-trend",
     )
-    monkeypatch.setattr(
-        "app.hub.account_runner.dashboard_bus.get_last_price",
-        lambda symbol: 120.0 if symbol == "BANKNIFTY30MAR2653700CE" else None,
-    )
+    bus = DashboardBus()
+    bus.record_tick("BANKNIFTY30MAR2653700CE", 120.0, datetime.now(timezone.utc))
+    monkeypatch.setattr("app.hub.account_runner.dashboard_bus", bus)
 
     runner = AccountRunner(
         tenant_id=account.tenant_id,
@@ -318,16 +319,10 @@ def test_sync_positions_resolves_ltp_from_instrument_metadata(monkeypatch):
         ),
         get_owner=lambda **_kwargs: "ema20-trend",
     )
-    monkeypatch.setattr(
-        "app.hub.account_runner.dashboard_bus.get_last_price",
-        lambda _symbol: None,
-    )
-    monkeypatch.setattr(
-        "app.hub.account_runner.dashboard_bus.get_last_price_for_instrument",
-        lambda *, symbol=None, token=None: 125.0
-        if symbol == "BANKNIFTY28JUL2658000CE"
-        else None,
-    )
+    bus = DashboardBus()
+    bus.set_instrument_meta({"ATM_CE": {"symbol": "BANKNIFTY28JUL2658000CE"}})
+    bus.record_tick("ATM_CE", 125.0, datetime.now(timezone.utc))
+    monkeypatch.setattr("app.hub.account_runner.dashboard_bus", bus)
 
     runner = AccountRunner(
         tenant_id=account.tenant_id,
@@ -396,10 +391,7 @@ def test_live_sync_positions_tags_snapshot_when_ltp_missing(monkeypatch, caplog)
         ),
         get_owner=lambda **_kwargs: "ema20-trend",
     )
-    monkeypatch.setattr(
-        "app.hub.account_runner.dashboard_bus.get_last_price",
-        lambda _symbol: None,
-    )
+    monkeypatch.setattr("app.hub.account_runner.dashboard_bus", DashboardBus())
     caplog.set_level("WARNING", logger="app.hub.account_runner")
 
     runner = AccountRunner(

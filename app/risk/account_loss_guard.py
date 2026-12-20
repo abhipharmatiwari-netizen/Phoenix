@@ -14,8 +14,8 @@ class AccountLossSnapshot:
     broker_account_id: str
     realized_pnl: float
     daily_realized_pnl: float
-    unrealized_pnl: float
-    daily_total_pnl: float
+    unrealized_pnl: float | None
+    daily_total_pnl: float | None
     max_daily_loss: float
     max_intraday_drawdown: float
     kill_switch_activated: bool
@@ -46,7 +46,7 @@ class AccountLossGuard:
         broker_account_id: Optional[BrokerAccountId],
         realized_pnl: float,
         daily_realized_pnl: float,
-        unrealized_pnl: float = 0.0,
+        unrealized_pnl: float | None = 0.0,
         daily_total_pnl: float | None = None,
         max_daily_loss: float,
         max_intraday_drawdown: float = 0.0,
@@ -56,17 +56,21 @@ class AccountLossGuard:
         key = self._key(tenant_id, broker_account_id)
         if key is None:
             return None
-        total_pnl = (
-            float(daily_total_pnl)
-            if daily_total_pnl is not None
-            else float(daily_realized_pnl) + float(unrealized_pnl)
-        )
+        # A missing mark invalidates the account total, even if a cached
+        # total was supplied. Realized P&L remains independently usable.
+        total_pnl = None
+        if unrealized_pnl is not None:
+            total_pnl = (
+                float(daily_total_pnl)
+                if daily_total_pnl is not None
+                else float(daily_realized_pnl) + float(unrealized_pnl)
+            )
         snapshot = AccountLossSnapshot(
             tenant_id=key[0],
             broker_account_id=key[1],
             realized_pnl=float(realized_pnl),
             daily_realized_pnl=float(daily_realized_pnl),
-            unrealized_pnl=float(unrealized_pnl),
+            unrealized_pnl=float(unrealized_pnl) if unrealized_pnl is not None else None,
             daily_total_pnl=total_pnl,
             max_daily_loss=float(max_daily_loss or 0.0),
             max_intraday_drawdown=float(max_intraday_drawdown or 0.0),

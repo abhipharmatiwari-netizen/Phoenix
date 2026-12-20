@@ -1404,6 +1404,22 @@ class PositionOwnershipStore:
             entry=entry,
         )
 
+    def has_unsettled_account(
+        self, *, tenant_id: TenantId, broker_account_id: BrokerAccountId,
+        pending_only: bool = False,
+    ) -> bool:
+        """Check both memory and storage without mutating ownership on a mode change."""
+        scope = self._account_scope(tenant_id, broker_account_id)
+        stored = self._backend.load_account_entries(
+            tenant_id=tenant_id, broker_account_id=broker_account_id,
+        )
+        with self._lock:
+            entries = [v for k, v in self._entries.items() if (k[0], k[2]) == scope]
+            entries.extend(stored.values())
+            if pending_only:
+                return any(entry.pending_by_strategy for entry in entries)
+            return any(not self._entry_empty(entry) for entry in entries)
+
     def get_owner(
         self,
         *,

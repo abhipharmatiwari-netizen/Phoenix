@@ -7,7 +7,7 @@ peak has crossed an arming floor (e.g. >= +Rs.500), the engine emits an
 exit order for that single position via the existing OrderRouter exit path.
 
 State is keyed by (tenant_id, broker_account_id, symbol) and persisted to
-Postgres so peaks survive restarts. State is cleared when the position
+Postgres in LIVE and the virtual state directory in SHADOW. State is cleared when the position
 closes (qty = 0).
 
 This is parallel to ProfitLockManager, which operates on account-level
@@ -202,7 +202,7 @@ class PostgresPositionTrailingLockBackend:
             conn.close()
 
     def list_states(
-        self, tenant_id: str, broker_account_id: str
+        self, tenant_id: str, broker_account_id: str, *, raise_on_failure: bool = False,
     ) -> Iterable[PositionTrailingLockState]:
         conn = self._connect()
         try:
@@ -224,6 +224,8 @@ class PostgresPositionTrailingLockBackend:
                 tenant_id,
                 broker_account_id,
             )
+            if raise_on_failure:
+                raise
             return
         finally:
             conn.close()
@@ -278,6 +280,7 @@ class PositionTrailingLockManager:
         tenant_id: TenantId,
         broker_account_id: BrokerAccountId,
         symbol: str,
+        position_opened_at: Optional[str] = None,
     ) -> PositionTrailingLockState:
         key = self._key(tenant_id, broker_account_id, symbol)
         state = self._states.get(key)
@@ -286,16 +289,26 @@ class PositionTrailingLockManager:
             if loaded is not None:
                 self._states[key] = loaded
                 state = loaded
-        if state is None:
+        if state is None or (position_opened_at and state.opened_at != position_opened_at):
             state = PositionTrailingLockState(
                 tenant_id=key[0],
                 broker_account_id=key[1],
                 symbol=key[2],
-                opened_at=self._now_iso(),
+                opened_at=position_opened_at or self._now_iso(),
             )
             self._states[key] = state
             self._persist(state)
         return state
+
+    def has_unresolved_peak(self, tenant_id: str, broker_account_id: str) -> bool:
+        """An unexplained position peak on a flat account needs review before a mode change."""
+        scope = (str(tenant_id), str(broker_account_id))
+        states = [s for key, s in self._states.copy().items() if key[:2] == scope]
+        if isinstance(self._backend, PostgresPositionTrailingLockBackend):
+            states.extend(self._backend.list_states(*scope, raise_on_failure=True))
+        else:
+            states.extend(self._backend.list_states(*scope))
+        return any(s.armed or s.peak_unrealized_pnl or s.last_exit_attempt_ts for s in states)
 
     def reset_position(
         self,
@@ -318,10 +331,12 @@ class PositionTrailingLockManager:
         floor_inr: float,
         giveback_pct: float,
         exit_cooldown_seconds: float,
+        position_opened_at: Optional[str] = None,
     ) -> PositionTrailingLockDecision:
         """Update peak + decide whether this position should be exited.
 
         Args:
+            position_opened_at: stable virtual entry timestamp, when available.
             current_unrealized_pnl: live unrealized P&L for this single position.
             floor_inr: minimum peak (in INR) before trailing arms. The lock will
                 NOT fire on a peak below this value, preventing churn on tiny
@@ -336,7 +351,7 @@ class PositionTrailingLockManager:
             PositionTrailingLockDecision describing the new peak, the lock
             floor (if armed), and whether an exit is required NOW.
         """
-        state = self._get_state(tenant_id, broker_account_id, symbol)
+        state = self._get_state(tenant_id, broker_account_id, symbol, position_opened_at)
         now_iso = self._now_iso()
         cur = float(current_unrealized_pnl or 0.0)
 

@@ -90,6 +90,21 @@ def _patch_pg_insert(monkeypatch, captured: List):
 
 # ---- tests ------------------------------------------------------------
 
+def test_virtual_fills_never_become_external_even_with_no_outbox(monkeypatch):
+    pnl = _CapturingPnLEngine()
+    store = InMemoryProcessedTradeStore()
+    reconciler = ExternalFillReconciler(pnl_engine=pnl, processed_store=store)
+    _patch_outbox(monkeypatch, [])
+    records = []
+    _patch_pg_insert(monkeypatch, records)
+    by_mode = _mk_order(order_id="one", side="SELL", qty=30, price=100)
+    by_mode.execution_mode = "SHADOW"
+    by_flag = _mk_order(order_id="two", side="BUY", qty=30, price=99)
+    by_flag.virtual = True
+    assert not reconciler.reconcile_orders(tenant_id="t", broker_account_id="a", orders=[by_mode, by_flag])
+    assert not records and not pnl.events
+
+
 def test_external_fill_is_ingested_once(monkeypatch):
     pnl = _CapturingPnLEngine()
     store = InMemoryProcessedTradeStore()

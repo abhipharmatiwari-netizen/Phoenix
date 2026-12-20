@@ -13,6 +13,7 @@ from app.data.postgres import connect_with_retry, get_control_plane_dsn
 logger = logging.getLogger(__name__)
 
 _CONTROL_PLANE_TABLES = {
+    "execution_mode_checkpoints",
     "tenants",
     "broker_accounts",
     "subscriptions",
@@ -20,7 +21,7 @@ _CONTROL_PLANE_TABLES = {
     "strategy_config_candidates",
     "users",
 }
-_SWEEP_TABLES = {"sweep_states", "eod_states"}
+_SWEEP_TABLES = {"sweep_states", "eod_states", "profit_lock_state"}
 _LIFECYCLE_TABLES = {"trade_processed_markers"}
 _KILL_SWITCH_TABLES = {"kill_switch_state"}
 _OUTBOX_TABLES = {"order_submission_outbox"}
@@ -37,6 +38,10 @@ _REQUIRED_INDEXES = {
     "idx_kill_switch_state_active",
 }
 _REQUIRED_COLUMNS = {
+    "profit_lock_state": {"peak_observed"},
+    "execution_mode_checkpoints": {
+        "broker_account_id", "tenant_id", "runner_mode", "phase", "revision", "updated_at",
+    },
     "broker_credentials": {
         "broker_account_id",
         "api_key",

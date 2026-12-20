@@ -32,6 +32,7 @@ from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
 from app.core.clock import IClock, SystemClock
 from app.core.dashboard_bus import dashboard_bus
+from app.core.execution_mode import process_trade_mode
 from app.core.identifiers import (
     BrokerAccountId,
     HubOrderId,
@@ -389,9 +390,28 @@ def _matches_order_symbol(position: object, order_req: OrderRequest) -> bool:
     return pos_symbol == order_symbol
 
 
+def _mode_evidence_conflicts(row: object, mode: str) -> bool:
+    """Legacy broker rows may be untagged. Never accept a contradictory tag."""
+    if isinstance(row, dict):
+        reported, virtual = row.get("execution_mode"), row.get("virtual")
+    else:
+        reported = getattr(row, "execution_mode", None)
+        virtual = getattr(row, "virtual", None)
+    if reported is not None and str(reported).strip().upper() != mode:
+        return True
+    if mode == "LIVE":
+        return virtual is not None and virtual is not False
+    if mode == "SHADOW":
+        return virtual is not None and virtual is not True
+    return False
+
+
 def _reducible_position_quantity(
     positions: list[object],
     order_req: OrderRequest,
+    *,
+    runner_mode: str,
+    enforce_product: bool,
 ) -> tuple[Optional[int], bool]:
     matched = False
     reducible = 0
@@ -399,13 +419,19 @@ def _reducible_position_quantity(
     for position in positions or []:
         if not _matches_order_symbol(position, order_req):
             continue
-        if order_req.require_position_evidence:
+        if _mode_evidence_conflicts(position, runner_mode):
+            continue
+        if enforce_product or order_req.require_position_evidence:
             product = (
                 position.get("product_type")
                 if isinstance(position, dict)
                 else getattr(position, "product_type", None)
             )
-            if product != order_req.product_type:
+            # A known different product would open exposure instead of
+            # covering it. Strict evidence also rejects missing product data.
+            if (
+                product is not None or order_req.require_position_evidence
+            ) and product != order_req.product_type:
                 continue
         matched = True
         qty = _position_quantity(position)
@@ -630,9 +656,27 @@ class OrderRouter:
         self._last_recovery_summary: dict[str, Any] = {}
         self._startup_recovery_block_new_entries = False
         self._startup_recovery_reason: Optional[str] = None
-        self._is_live_mode: bool = (
-            str(os.getenv("TRADE_MODE", "PAPER")).strip().upper() == "LIVE"
-        )
+        self._process_mode = process_trade_mode()
+        self._is_live_mode = self._process_mode == "LIVE"
+
+    def _runner_mode(self, runner: Any) -> Optional[str]:
+        """Resolve the actual account destination before submitting or recovering."""
+        mode = getattr(runner, "runtime_mode", None)
+        mode = mode.strip().upper() if isinstance(mode, str) else None
+        if self._process_mode == "SHADOW" and mode != "SHADOW":
+            return None
+        # Legacy runners without an account-specific mode use deployment policy.
+        mode = mode or self._process_mode
+        return mode if mode in {"LIVE", "SHADOW", "PAPER"} else None
+
+    @staticmethod
+    def _outbox_mode_matches(record: OrderOutboxRecord, mode: str) -> bool:
+        """Never infer the origin of an old pending submission from today's mode."""
+        origin = record.order_request.get("origin_execution_mode")
+        response = record.broker_response or {}
+        if _mode_evidence_conflicts(response, mode):
+            return False
+        return (origin or response.get("execution_mode")) == mode
 
     @staticmethod
     def _pending_idempotency_response() -> OrderResponse:
@@ -933,6 +977,11 @@ class OrderRouter:
                         "OrderRouter: failed to write order CSV for hub_order_id=%s",
                         hub_order_id,
                     )
+            # Legacy reporting rows have no execution-mode column. The CSV
+            # above and the durable outbox retain the simulated order.
+            if (self._process_mode == "SHADOW" or record["virtual"]
+                    or record["execution_mode"] == "SHADOW" or order_req.origin_execution_mode == "SHADOW"):
+                return
             bq_record = {
                 "hub_order_id": record.get("hub_order_id"),
                 "tenant_id": record.get("tenant_id"),
@@ -1119,7 +1168,13 @@ class OrderRouter:
                     else None
                 )
             )
-            insert_trade_record(trade_row, insert_id=trade_insert_id)
+            virtual = (self._process_mode == "SHADOW" or trade_row_csv["virtual"]
+                       or trade_row_csv["execution_mode"] == "SHADOW"
+                       or order_req.origin_execution_mode == "SHADOW")
+            if not virtual:
+                insert_trade_record(trade_row, insert_id=trade_insert_id)
+            if self._is_live_mode and virtual:
+                return
 
             if self._pnl_engine is not None:
                 event = TradeEvent(
@@ -1299,11 +1354,18 @@ class OrderRouter:
             idempotency_claimed = True
 
         runner = self._hub.get_runner(broker_account_id)
-        if runner is None or not runner.is_running:
+        runner_mode = self._runner_mode(runner) if runner is not None else None
+        mode_conflict = not runner_mode or (
+            order_req.origin_execution_mode is not None
+            and order_req.origin_execution_mode != runner_mode
+        )
+        if runner is None or not runner.is_running or mode_conflict:
             msg = (
                 f"No active runner for broker_account_id={broker_account_id}; "
                 f"cannot route order."
             )
+            if runner is not None and mode_conflict:
+                msg = "execution_mode_conflict"
             log_event(
                 logger,
                 event_type="ORDER_REJECTED",
@@ -1324,6 +1386,22 @@ class OrderRouter:
                 average_price=None,
             )
             return _finalize_response(response)
+
+        # A LIVE process has shared LIVE protection stores. It cannot safely
+        # start new simulated exposure until account-level isolation is proven.
+        mixed_shadow = self._is_live_mode and runner_mode == "SHADOW"
+        hold = getattr(runner, "mode_transition_reason", None)
+        if isinstance(hold, str) and hold and not order_req.is_exit_order:
+            logger.warning("MODE_TRANSITION_ENTRY_BLOCKED reason=%s", hold)
+            return _finalize_response(OrderResponse(
+                broker_order_id="", status="REJECTED", message="mode_transition_pending",
+            ))
+        if mixed_shadow and not order_req.is_exit_order:
+            logger.error("mixed_execution_mode_entry_blocked: SHADOW runner in LIVE process")
+            return _finalize_response(OrderResponse(
+                broker_order_id="", status="REJECTED",
+                message="mixed_execution_mode_entry_blocked",
+            ))
 
         ok_preflight, preflight_reason, lots, lot_size, broker_qty, underlying = _preflight_order_quantity(
             order_req
@@ -1363,9 +1441,29 @@ class OrderRouter:
 
         balance = self._state_store.get_balance(broker_account_id)
         positions = self._state_store.get_positions(broker_account_id)
+        if mixed_shadow:
+            # An untagged snapshot might describe the real account. Require
+            # positive virtual evidence in addition to the normal exit checks.
+            positions = [
+                pos for pos in positions or []
+                if (pos.get("virtual") if isinstance(pos, dict) else getattr(pos, "virtual", None))
+                is True
+            ]
 
         order_req_for_exec = order_req
-        if self._is_live_mode and not is_exit_order:
+        # Match LIVE sizing and position evidence rules even for a virtual
+        # account in a mixed deployment. Persistence policy stays separate.
+        enforce_position_limits = self._is_live_mode or runner_mode in {"LIVE", "SHADOW"}
+        if enforce_position_limits and not is_exit_order:
+            if any(
+                _position_quantity(pos) and _mode_evidence_conflicts(pos, runner_mode)
+                for pos in positions or []
+            ):
+                logger.error("position_execution_mode_conflict: blocking entry in %s", runner_mode)
+                return _finalize_response(OrderResponse(
+                    broker_order_id="", status="REJECTED",
+                    message="position_execution_mode_conflict",
+                ))
             effective_lots = int(lots or 0)
             limits = _limits_for_underlying(underlying)
             max_lots_per_trade = limits.get("max_lots_per_trade")
@@ -1456,6 +1554,8 @@ class OrderRouter:
             reducible_qty, matched_position = _reducible_position_quantity(
                 positions,
                 order_req_exec,
+                runner_mode=runner_mode,
+                enforce_product=enforce_position_limits,
             )
             if matched_position:
                 if reducible_qty is None or reducible_qty <= 0:
@@ -1509,7 +1609,7 @@ class OrderRouter:
                     )
                     broker_qty = int(reducible_qty)
                     order_req_exec = replace(order_req_exec, quantity=int(reducible_qty))
-            elif self._is_live_mode or order_req_exec.require_position_evidence:
+            elif enforce_position_limits or order_req_exec.require_position_evidence:
                 log_event(
                     logger,
                     event_type="ORDER_EXIT_REJECTED_NO_POSITION_EVIDENCE",
@@ -1591,7 +1691,7 @@ class OrderRouter:
                 except Exception:
                     pass
                 return _finalize_response(rejected)
-        order_req_exec = policy_ctx.order_req
+        order_req_exec = replace(policy_ctx.order_req, origin_execution_mode=runner_mode)
         ownership_strategy_id = self._resolve_ownership_strategy_id(
             strategy_id=strategy_id,
             order_req=order_req_exec,
@@ -1611,6 +1711,18 @@ class OrderRouter:
                 created_at=self._clock.now_utc(),
             )
             if not claimed:
+                if not self._outbox_mode_matches(existing_record, runner_mode):
+                    self._release_position_ownership_pending(
+                        tenant_id=tenant_id,
+                        broker_account_id=broker_account_id,
+                        strategy_id=strategy_id,
+                        policy_ctx=policy_ctx,
+                    )
+                    return _finalize_response(OrderResponse(
+                        broker_order_id="", status="REJECTED",
+                        message="outbox_execution_mode_conflict",
+                        filled_quantity=0, average_price=None,
+                    ))
                 hub_order_id = str(existing_record.hub_order_id or hub_order_id)
                 duplicate = (
                     existing_record.as_order_response()
@@ -1758,6 +1870,7 @@ class OrderRouter:
                     response=response,
                     contract_key=policy_ctx.position_ownership_contract_key,
                     ownership_strategy_id=ownership_strategy_id,
+                    ownership_pending_acquired=bool(policy_ctx.position_ownership_lock_acquired),
                 )
             except Exception:
                 logger.exception(
@@ -1765,10 +1878,9 @@ class OrderRouter:
                     hub_order_id,
                     broker_order_id,
                 )
-                if self._is_live_mode:
-                    # §68: In LIVE, a broker submit that succeeds but cannot be
-                    # persisted to the lifecycle store leaves an untracked real order.
-                    # Block further order flow and raise to surface the failure.
+                if self._is_live_mode or runner_mode == "SHADOW":
+                    # A second fill path after a partial lifecycle write risks
+                    # double counting. Hold both modes for reconciliation.
                     self.set_startup_recovery_gate(
                         block_new_entries=True,
                         reason="lifecycle_persist_failed_after_broker_submit",
@@ -1786,6 +1898,11 @@ class OrderRouter:
                     ownership_strategy_id=ownership_strategy_id,
                 )
         else:
+            if mixed_shadow and is_terminal_fill(classified_state):
+                self._release_position_ownership_pending(
+                    tenant_id=tenant_id, broker_account_id=broker_account_id,
+                    strategy_id=strategy_id, policy_ctx=policy_ctx,
+                )
             self._record_trade_and_pnl(
                 hub_order_id=hub_order_id,
                 tenant_id=tenant_id,
@@ -1847,7 +1964,19 @@ class OrderRouter:
             broker_account_id = BrokerAccountId(record.broker_account_id)
             strategy_id = StrategyId(record.strategy_id)
             runner = self._hub.get_runner(broker_account_id)
-            if runner is None or not runner.is_running:
+            hold = getattr(runner, "mode_transition_reason", None)
+            if runner is None or not runner.is_running or (isinstance(hold, str) and hold):
+                summary["deferred"] += 1
+                continue
+
+            runner_mode = self._runner_mode(runner)
+            if not runner_mode or not self._outbox_mode_matches(record, runner_mode):
+                # Leave the original record untouched for reconciliation, including
+                # legacy pending orders whose execution mode cannot be established.
+                logger.error(
+                    "outbox_execution_mode_conflict: deferring %s submission in %s",
+                    record.status, runner_mode or "unverified mode",
+                )
                 summary["deferred"] += 1
                 continue
 
@@ -1860,12 +1989,21 @@ class OrderRouter:
                 orders=list(snapshot_orders or []),
             )
             if matched_order is not None:
+                if _mode_evidence_conflicts(matched_order, runner_mode):
+                    logger.error(
+                        "outbox_execution_mode_conflict: deferring incompatible snapshot in %s",
+                        runner_mode,
+                    )
+                    summary["deferred"] += 1
+                    continue
                 adopted_response = OrderResponse(
                     broker_order_id=str(getattr(matched_order, "order_id", "") or "").strip(),
                     status=str(getattr(matched_order, "status", "") or "OPEN"),
                     message="recovered_from_broker_snapshot",
                     filled_quantity=int(getattr(matched_order, "filled_quantity", 0) or 0),
                     average_price=getattr(matched_order, "average_price", None),
+                    execution_mode=runner_mode,
+                    virtual=getattr(matched_order, "virtual", None),
                 )
                 updated_record = (
                     self._record_outbox_response(
@@ -1886,6 +2024,12 @@ class OrderRouter:
                 continue
 
             if record.status == "PENDING":
+                if self._is_live_mode and runner_mode == "SHADOW":
+                    # Recovery dispatches directly, without a fresh reduction
+                    # check. Hold even an old exit for explicit reconciliation.
+                    logger.error("mixed_execution_mode_recovery_deferred: SHADOW in LIVE process")
+                    summary["deferred"] += 1
+                    continue
                 try:
                     self._submission_outbox.mark_submitting(
                         tenant_id=tenant_id,

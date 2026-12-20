@@ -78,6 +78,9 @@ class OrderRequest:
     account_id: Optional[str] = None           # canonical account scope for exit/audit
     # Require a matching broker position on every routed account, including in SHADOW.
     require_position_evidence: bool = False
+    # Set by the router when reserving a submission. A recovered request may
+    # only be dispatched by a runner in the original execution mode.
+    origin_execution_mode: Optional[str] = None
 
     @property
     def is_exit_order(self) -> bool:
@@ -141,6 +144,8 @@ class OrderStatus:
     # compatibility with adapters that don't populate them.
     status_message: Optional[str] = None
     error_code: Optional[str] = None
+    # Cumulative charges on executed units, when supplied by the adapter.
+    fees: float = 0.0
 
 
 @dataclass

@@ -154,7 +154,10 @@ class StateStore:
             # Add first-seen timestamps for newly opened positions.
             for p in positions_copy:
                 k = _key(p)
-                if k not in state.positions_first_seen_ts:
+                # Virtual fills supply a stable entry timestamp across restarts.
+                if getattr(p, "virtual", False) is True and getattr(p, "entry_ts", None):
+                    state.positions_first_seen_ts[k] = p.entry_ts
+                elif k not in state.positions_first_seen_ts:
                     state.positions_first_seen_ts[k] = now_iso
                 # populate entry_ts onto Position for API serialization
                 try:

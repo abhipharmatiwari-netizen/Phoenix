@@ -25,7 +25,7 @@ from app.brokers.base import (
 from app.config.settings import get_settings
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.postgres import connect_with_retry, get_control_plane_dsn
-from app.orders.position_ownership import ContractKey
+from app.orders.position_ownership import ContractKey, derive_contract_key_from_position
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,8 @@ _TERMINAL_NON_FILL_STATUSES = {
 
 
 class OrderSubmissionOutbox(Protocol):
+    def has_active_submissions(self, broker_account_id: BrokerAccountId) -> bool: ...
+
     def reserve_submission(
         self,
         *,
@@ -216,6 +218,8 @@ def _serialize_order_request(order_req: OrderRequest) -> dict[str, Any]:
         "contract_key_ref": order_req.contract_key_ref,
         "strategy_id": order_req.strategy_id,
         "account_id": order_req.account_id,
+        "origin_execution_mode": order_req.origin_execution_mode,
+        "require_position_evidence": order_req.require_position_evidence,
     }
 
 
@@ -249,6 +253,8 @@ def _deserialize_order_request(payload: dict[str, Any]) -> OrderRequest:
         contract_key_ref=payload.get("contract_key_ref"),
         strategy_id=payload.get("strategy_id"),
         account_id=payload.get("account_id"),
+        origin_execution_mode=payload.get("origin_execution_mode"),
+        require_position_evidence=bool(payload.get("require_position_evidence", False)),
     )
 
 
@@ -344,6 +350,13 @@ class OrderOutboxRecord:
 
 
 class InMemoryOrderSubmissionOutbox:
+    def has_active_submissions(self, broker_account_id: BrokerAccountId) -> bool:
+        with self._lock:
+            return any(
+                record.broker_account_id == broker_account_id and record.status in _ACTIVE_OUTBOX_STATUSES
+                for record in self._records.values()
+            )
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._records: dict[tuple[str, str, str, str], OrderOutboxRecord] = {}
@@ -543,6 +556,62 @@ class InMemoryOrderSubmissionOutbox:
 
 
 class PostgresOrderSubmissionOutbox:
+    def confirmed_virtual_entry(self, record) -> Optional[tuple[str, str]]:
+        """Recover a virtual opening only from one matching durable acknowledgement."""
+        if not record.opened_by_order_id or not record.position_id:
+            return None
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT status, COALESCE(ownership_strategy_id, strategy_id), "
+                    f"order_request_json, broker_response_json, contract_key_json FROM {self._table} "
+                    "WHERE tenant_id = %s AND broker_account_id = %s AND broker_order_id = %s LIMIT 2",
+                    (record.tenant_id, record.account_id, record.opened_by_order_id),
+                )
+                rows = cur.fetchall()
+        if len(rows) != 1:
+            return None
+        status, owner, raw_request, raw_response, raw_contract = rows[0]
+        request = _parse_json_payload(raw_request)
+        response = _parse_json_payload(raw_response)
+        contract = _deserialize_contract_key(_parse_json_payload(raw_contract))
+        label, symbol = request.get("position_label"), request.get("symbol")
+        filled = response.get("filled_quantity")
+        requested = request.get("quantity")
+        if (status != OUTBOX_STATUS_TERMINAL_FILL or owner != record.strategy_id
+                or request.get("origin_execution_mode") != "SHADOW"
+                or request.get("purpose") != "ENTRY" or request.get("side") != record.side
+                or request.get("account_id") not in (None, "", record.account_id)
+                or response.get("broker_order_id") != record.opened_by_order_id
+                or response.get("virtual") is not True or response.get("execution_mode") != "SHADOW"
+                or type(filled) is not int or type(requested) is not int or not 0 < filled <= requested
+                or not isinstance(response.get("status"), str)
+                or _outbox_status_from_response(_deserialize_order_response(response)) != status
+                or not isinstance(label, str) or not label.strip()
+                or not isinstance(symbol, str) or not symbol.strip()):
+            return None
+        # Rebuild from the historical symbol alone. Today's rolling label or
+        # instrument cache may already refer to a different strike.
+        if contract is not None:
+            derived, _ = derive_contract_key_from_position(request, meta_resolver=lambda **_: None)
+            if not derived or derived.as_storage_key() != contract.as_storage_key():
+                return None
+            if repr(contract.as_storage_key()) != record.contract_key:
+                return None
+        elif raw_contract is not None or symbol != record.contract_key:
+            return None
+        return label, symbol
+
+    def has_active_submissions(self, broker_account_id: BrokerAccountId) -> bool:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT 1 FROM {self._table} WHERE broker_account_id = %s "
+                    "AND status = ANY(%s) LIMIT 1",
+                    (str(broker_account_id), list(_ACTIVE_OUTBOX_STATUSES)),
+                )
+                return cur.fetchone() is not None
+
     def __init__(self, *, dsn: str, table_name: str = "order_submission_outbox") -> None:
         self._dsn = dsn
         self._table = _safe_identifier(table_name, "order_submission_outbox")

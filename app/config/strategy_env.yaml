@@ -193,8 +193,8 @@ delta:
 risk:
   capital_auto_resize_enabled: true
   max_open_spreads_per_underlying: 1
-  max_daily_loss: 1500
-  max_intraday_drawdown: 2000
+  max_daily_loss: 10000
+  max_intraday_drawdown: 2500
   kill_switch_square_off_open_positions: true
   risk_limits:
     default:

@@ -6,9 +6,12 @@ Stores ticks, indicators, positions, and PnL snapshots for the UI.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from app.core.quote_freshness import quote_age_error
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +185,58 @@ class DashboardBus:
             label = self._resolve_label_locked(symbol=symbol, token=token)
             tick = self._last_ticks.get(label) if label else None
             return dict(tick) if tick else None
+
+    def get_fresh_contract_price(
+        self,
+        *,
+        symbol: str,
+        as_of: datetime,
+        max_age_seconds: Optional[float] = None,
+        token: Optional[str] = None,
+        allow_token_only: bool = False,
+    ) -> tuple[Optional[float], str]:
+        """Resolve the contract and read the tick atomically across label rolls.
+
+        The second value identifies the quote label or the reason it was rejected.
+        A token can disambiguate missing metadata, but cannot override a conflicting
+        symbol. A direct symbol tick is valid when the feed uses symbols as labels.
+        """
+        symbol = str(symbol or "").strip()
+        token = str(token or "").strip()
+        if not symbol and not (allow_token_only and token):
+            return None, "missing_symbol"
+        with self._lock:
+            label = self._resolve_label_locked(symbol=symbol, token=token) or symbol
+            meta = self._instrument_meta.get(label, {})
+            mapped_symbol = str(meta.get("symbol") or "").strip()
+            # Some restored positions retain only the original broker token.
+            # Resolve its current symbol under the same lock as the tick.
+            if not symbol:
+                if not mapped_symbol:
+                    return None, "missing_symbol"
+                symbol = mapped_symbol
+            mapped_token = str(
+                meta.get("token") or meta.get("symboltoken") or meta.get("instrument_token") or ""
+            ).strip()
+            if mapped_symbol and mapped_symbol.upper() != symbol.upper():
+                return None, "symbol_mismatch"
+            if token and mapped_token and token != mapped_token:
+                return None, "token_mismatch"
+            tick = self._last_ticks.get(label)
+            if not tick:
+                return None, "missing_quote"
+            price, ts = tick.get("price"), tick.get("ts")
+
+        try:
+            price = float(price)
+        except (TypeError, ValueError, OverflowError):
+            return None, "invalid_price"
+        if not math.isfinite(price) or price <= 0:
+            return None, "invalid_price"
+        error = quote_age_error(symbol, ts, as_of=as_of, max_age_seconds=max_age_seconds)
+        if error:
+            return None, error
+        return price, label
 
     # Return latest raw tick payload for a label.
     def get_last_tick(self, label: str) -> Optional[Dict[str, Any]]:

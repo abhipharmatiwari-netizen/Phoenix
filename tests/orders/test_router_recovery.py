@@ -7,10 +7,12 @@ import pytest
 
 from app.brokers.base import (
     OrderRequest,
+    OrderPurpose,
     OrderResponse,
     OrderSide,
     OrderStatus,
     OrderType,
+    Position,
     ProductType,
     TimeInForce,
 )
@@ -112,7 +114,14 @@ def _request(idempotency_key: str | None = None) -> OrderRequest:
 
 
 @pytest.mark.anyio
-async def test_router_replays_completed_outbox_response_across_router_restart(monkeypatch):
+@pytest.mark.parametrize(
+    "origin,destination",
+    [("PAPER", "PAPER"), ("SHADOW", "SHADOW"), ("LIVE", "LIVE"),
+     ("SHADOW", "LIVE"), ("LIVE", "SHADOW")],
+)
+async def test_router_replays_completed_outbox_response_across_router_restart(
+    monkeypatch, origin, destination
+):
     mod = importlib.import_module(MODULE_PATH)
     _patch_router_basics(monkeypatch, mod)
 
@@ -120,6 +129,8 @@ async def test_router_replays_completed_outbox_response_across_router_restart(mo
     runner = _SuccessRunner(broker_order_id="OID-OUTBOX-1")
     state_store = StateStore()
 
+    monkeypatch.setenv("TRADE_MODE", origin)
+    runner.runtime_mode = origin
     router_1 = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -128,6 +139,15 @@ async def test_router_replays_completed_outbox_response_across_router_restart(mo
         state_store=state_store,
         submission_outbox=outbox,
     )
+    first_hub_id, first_response = await router_1.submit_order(
+        tenant_id="tenant-1",
+        broker_account_id="A1",
+        strategy_id="ema20-trend",
+        order_req=_request(idempotency_key="idem-outbox-1"),
+    )
+    assert outbox.list_active_submissions()[0].order_request["origin_execution_mode"] == origin
+    monkeypatch.setenv("TRADE_MODE", destination)
+    runner.runtime_mode = destination
     router_2 = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -135,13 +155,6 @@ async def test_router_replays_completed_outbox_response_across_router_restart(mo
         profit_engine=None,
         state_store=state_store,
         submission_outbox=outbox,
-    )
-
-    first_hub_id, first_response = await router_1.submit_order(
-        tenant_id="tenant-1",
-        broker_account_id="A1",
-        strategy_id="ema20-trend",
-        order_req=_request(idempotency_key="idem-outbox-1"),
     )
     second_hub_id, second_response = await router_2.submit_order(
         tenant_id="tenant-1",
@@ -154,17 +167,45 @@ async def test_router_replays_completed_outbox_response_across_router_restart(mo
     assert second_hub_id == "idem-outbox-1"
     assert runner.calls == 1
     assert first_response.broker_order_id == "OID-OUTBOX-1"
-    assert second_response.broker_order_id == "OID-OUTBOX-1"
+    if origin == destination:
+        assert second_response.broker_order_id == "OID-OUTBOX-1"
+    else:
+        assert second_response.status == "REJECTED"
+        assert second_response.message == "outbox_execution_mode_conflict"
+        assert not second_response.broker_order_id
+        summary = await router_2.recover_submission_outbox()
+        assert summary["deferred"] == 1
+        assert summary["rehydrated"] == summary["replayed"] == 0
+        assert runner.calls == 1
 
 
 @pytest.mark.anyio
-async def test_router_recovery_adopts_broker_snapshot_after_submit_timeout(monkeypatch):
+@pytest.mark.parametrize(
+    "mode,snapshot_mode,virtual,adopt",
+    [
+        ("PAPER", None, None, True),
+        ("LIVE", None, None, True),
+        ("LIVE", "SHADOW", True, False),
+        ("LIVE", None, True, False),
+        ("SHADOW", "SHADOW", True, True),
+        ("SHADOW", "LIVE", False, False),
+    ],
+)
+async def test_router_recovery_adopts_broker_snapshot_after_submit_timeout(
+    monkeypatch, mode, snapshot_mode, virtual, adopt
+):
+    monkeypatch.setenv("TRADE_MODE", mode)
     mod = importlib.import_module(MODULE_PATH)
     _patch_router_basics(monkeypatch, mod)
 
     inserted_rows: list[dict] = []
+    reporting: list[dict] = []
     monkeypatch.setattr(
         "app.orders.order_lifecycle.insert_trade_record",
+        lambda row, **_kwargs: reporting.append(dict(row)),
+    )
+    monkeypatch.setattr(
+        "app.data.trade_store_postgres.insert_trade_postgres",
         lambda row, **_kwargs: inserted_rows.append(dict(row)),
     )
 
@@ -181,6 +222,7 @@ async def test_router_recovery_adopts_broker_snapshot_after_submit_timeout(monke
         request_symbol="NIFTY17FEB2625750CE",
         quantity=1,
     )
+    runner.runtime_mode = mode
     router = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -202,18 +244,114 @@ async def test_router_recovery_adopts_broker_snapshot_after_submit_timeout(monke
     active_records = outbox.list_active_submissions()
     assert len(active_records) == 1
     assert active_records[0].status == OUTBOX_STATUS_SUBMITTING
+    snapshot = state_store.get_order_snapshot("A1")
+    snapshot[0].execution_mode = snapshot_mode
+    snapshot[0].virtual = virtual
+    state_store.set_order_snapshot("A1", snapshot)
 
     summary = await router.recover_submission_outbox()
 
+    if not adopt:
+        assert summary["deferred"] == summary["unresolved_active"] == 1
+        assert summary["adopted"] == summary["replayed"] == 0
+        assert runner.calls == 1
+        assert inserted_rows == reporting == []
+        assert outbox.list_active_submissions()[0].status == OUTBOX_STATUS_SUBMITTING
+        return
     assert summary["adopted"] == 1
     assert runner.calls == 1
     assert len(inserted_rows) == 1
     assert inserted_rows[0]["trade_id"] == "OID-RECOVER-1"
+    assert inserted_rows[0]["execution_mode"] == mode
+    assert inserted_rows[0]["virtual"] is (mode == "SHADOW")
+    assert [row["trade_id"] for row in reporting] == ([] if mode == "SHADOW" else ["OID-RECOVER-1"])
     assert outbox.list_active_submissions() == []
 
 
 @pytest.mark.anyio
-async def test_router_recovery_replays_pending_outbox_submission(monkeypatch):
+@pytest.mark.parametrize("purpose,virtual,accepted", [
+    (OrderPurpose.ENTRY, True, False), (OrderPurpose.ADJUST, True, False),
+    (OrderPurpose.EXIT, None, False), (OrderPurpose.EXIT, False, False),
+    (OrderPurpose.EXIT, True, True),
+])
+async def test_live_deployment_only_allows_confirmed_virtual_covers_on_shadow_runner(
+    monkeypatch, purpose, virtual, accepted
+):
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    mod = importlib.import_module(MODULE_PATH)
+    _patch_router_basics(monkeypatch, mod)
+    runner = _SuccessRunner(broker_order_id="virtual-id", status="OPEN")
+    runner.runtime_mode = "SHADOW"
+    store = StateStore()
+    req = _request("mixed")
+    req.purpose = purpose
+    if purpose == OrderPurpose.EXIT:
+        store.set_positions("A1", [
+            Position(req.symbol, -65, 100, ProductType.INTRADAY, virtual=virtual),
+        ])
+    router = mod.OrderRouter(
+        hub=_Hub(runner), capital_engine=None, risk_engine=None, profit_engine=None,
+        state_store=store, submission_outbox=InMemoryOrderSubmissionOutbox(), interceptors=(),
+    )
+    _, response = await router.submit_order("tenant-1", "A1", "ema20-trend", req)
+    assert runner.calls == int(accepted)
+    assert response.status == ("OPEN" if accepted else "REJECTED")
+    if purpose != OrderPurpose.EXIT:
+        assert response.message == "mixed_execution_mode_entry_blocked"
+
+
+@pytest.mark.anyio
+async def test_transition_holds_entries_and_replay_but_allows_verified_cover(monkeypatch):
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    mod = importlib.import_module(MODULE_PATH)
+    _patch_router_basics(monkeypatch, mod)
+    store = StateStore()
+    runner = _SuccessRunner(broker_order_id="protective", status="OPEN")
+    runner.runtime_mode = "LIVE"
+    runner.mode_transition_reason = "open_or_unverified_position"
+    outbox = InMemoryOrderSubmissionOutbox()
+    router = mod.OrderRouter(
+        hub=_Hub(runner), capital_engine=None, risk_engine=None, profit_engine=None,
+        state_store=store, submission_outbox=outbox, interceptors=(),
+    )
+    entry = _request("held")
+    entry.origin_execution_mode = "LIVE"
+    _, response = await router.submit_order("tenant-1", "A1", "ema20-trend", entry)
+    assert response.message == "mode_transition_pending"
+    assert not outbox.has_active_submissions("A1")
+    outbox.reserve_submission(
+        tenant_id="tenant-1", broker_account_id="A1", strategy_id="ema20-trend",
+        submission_key="held", hub_order_id="held", order_req=entry, contract_key=None,
+        ownership_strategy_id=None, created_at=datetime.now(timezone.utc),
+    )
+    summary = await router.recover_submission_outbox()
+    assert summary["deferred"] == 1 and runner.calls == 0
+    store.set_positions("A1", [Position(entry.symbol, -65, 100, ProductType.INTRADAY)])
+    cover = _request("protect")
+    cover.purpose = OrderPurpose.EXIT
+    _, response = await router.submit_order("tenant-1", "A1", "ema20-trend", cover)
+    assert response.status == "OPEN" and runner.calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "origin,destination,should_replay",
+    [
+        ("LIVE", "LIVE", True),
+        ("SHADOW", "SHADOW", True),
+        ("SHADOW", "LIVE", False),
+        ("SHADOW", "MIXED", False),
+        ("LIVE", "SHADOW", False),
+        (None, "LIVE", False),
+        (None, "SHADOW", False),
+        ("PAPER", "PAPER", True),
+        (None, "PAPER", False),
+    ],
+)
+async def test_router_recovery_replays_pending_outbox_submission(
+    monkeypatch, origin, destination, should_replay
+):
+    monkeypatch.setenv("TRADE_MODE", "LIVE" if destination == "MIXED" else destination)
     mod = importlib.import_module(MODULE_PATH)
     _patch_router_basics(monkeypatch, mod)
 
@@ -226,6 +364,7 @@ async def test_router_recovery_replays_pending_outbox_submission(monkeypatch):
         submission_outbox=outbox,
     )
     runner = _SuccessRunner(broker_order_id="OID-PENDING-1", status="OPEN")
+    runner.runtime_mode = "SHADOW" if destination == "MIXED" else destination
     router = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -236,22 +375,32 @@ async def test_router_recovery_replays_pending_outbox_submission(monkeypatch):
         submission_outbox=outbox,
     )
 
+    request = _request(idempotency_key="idem-pending-1")
+    request.origin_execution_mode = origin
+    request.require_position_evidence = True
     claimed, record = outbox.reserve_submission(
         tenant_id="tenant-1",
         broker_account_id="A1",
         strategy_id="ema20-trend",
         submission_key="idem-pending-1",
         hub_order_id="idem-pending-1",
-        order_req=_request(idempotency_key="idem-pending-1"),
+        order_req=request,
         contract_key=None,
         ownership_strategy_id=None,
         created_at=datetime.now(timezone.utc),
     )
     assert claimed is True
     assert record.status == "PENDING"
+    assert record.as_order_request().origin_execution_mode == origin
+    assert record.as_order_request().require_position_evidence is True
 
     summary = await router.recover_submission_outbox()
 
+    if not should_replay:
+        assert summary["deferred"] == summary["unresolved_active"] == 1
+        assert summary["replayed"] == summary["adopted"] == runner.calls == 0
+        assert outbox.list_active_submissions()[0].status == "PENDING"
+        return
     assert summary["replayed"] == 1
     assert runner.calls == 1
     active_records = outbox.list_active_submissions()

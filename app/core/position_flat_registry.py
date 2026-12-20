@@ -64,9 +64,37 @@ class PositionFlatRegistry:
             except ValueError:
                 pass
 
+    def has_account_exposure(
+        self, tenant_id: str, broker_account_id: str, *,
+        verified_virtual: set[tuple[str, str, str]] | None = None,
+    ) -> bool:
+        """Do not resume entries while a strategy or its risk manager still sees exposure."""
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for strategy in subscribers:
+            risk = getattr(strategy, "risk_manager", None)
+            if (not getattr(risk, "tenant_id", None) or not getattr(risk, "broker_account_id", None)):
+                if getattr(strategy, "_managed_positions", None):
+                    return True
+                continue
+            if (getattr(risk, "tenant_id", None) != tenant_id
+                    or getattr(risk, "broker_account_id", None) != broker_account_id):
+                continue
+            if getattr(risk, "open_positions", None) or getattr(strategy, "_exit_in_flight", False):
+                return True
+            for label, held in list(getattr(strategy, "_managed_positions", {}).items()):
+                identity = (getattr(held, "entry_order_id", None), label, getattr(held, "broker_symbol", None))
+                if (verified_virtual and getattr(held, "execution_mode", None) == "SHADOW"
+                        and identity in verified_virtual):
+                    continue
+                return True
+        return False
+
     def notify(
         self, label: str, reason: str, *, symbol: str | None = None,
         tenant_id: str | None = None, broker_account_id: str | None = None,
+        virtual_order_id: str | None = None,
+        source_risk: object | None = None,
     ) -> None:
         """Notify all subscribers that a scope label is authoritatively flat.
 
@@ -77,6 +105,8 @@ class PositionFlatRegistry:
             subscribers = list(self._subscribers)
 
         for strategy in subscribers:
+            if source_risk is not None and getattr(strategy, "risk_manager", None) is not source_risk:
+                continue
             if symbol is not None:
                 # A label can be reused across accounts or during an ATM roll.
                 risk = getattr(strategy, "risk_manager", None)
@@ -86,6 +116,12 @@ class PositionFlatRegistry:
                     continue
                 held = getattr(strategy, "_managed_positions", {}).get(label)
                 if getattr(held, "broker_symbol", None) != symbol:
+                    continue
+                if virtual_order_id and (
+                    getattr(held, "execution_mode", None) != "SHADOW"
+                    or getattr(held, "entry_order_id", None) != virtual_order_id
+                    or getattr(risk, "open_positions", {}).get(label)
+                ):
                     continue
             fn = getattr(strategy, "on_position_flat_by_sync", None)
             if not callable(fn):

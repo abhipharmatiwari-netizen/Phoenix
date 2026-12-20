@@ -651,6 +651,33 @@ def test_ema20_warns_when_qty_equals_known_lot_size(monkeypatch, caplog):
     )
 
 
+@pytest.mark.parametrize("status,filled,average,confirmed", [
+    ("COMPLETE", 2, 101.5, True),
+    ("OPEN", 0, 101.5, False),
+    ("PARTIALLY_FILLED", 1, 101.5, False),
+    ("FILLED", 1, 101.5, False),
+    ("FILLED", 2, 0.0, False),
+    ("FILLED", 2, float("nan"), False),
+])
+def test_only_a_complete_priced_fill_replaces_the_option_mark(monkeypatch, status, filled, average, confirmed):
+    mod, strategy = _make_strategy(monkeypatch, require_rsi_falling="0", sl_pct=0.15, tp_pct=0.10)
+    strategy.last_price["NG_ATM_CE_100"] = 100.0
+    monkeypatch.setattr(mod, "place_order_via_bridge", lambda **_: OrderResponse(
+        broker_order_id="test", status=status, message="test", requested_quantity=2,
+        filled_quantity=filled, average_price=average,
+    ))
+    strategy.on_bar(
+        "NG_FUT", 300, _make_candle(datetime(2026, 12, 18, 4, 0, tzinfo=timezone.utc), 90.0),
+        {"ema_20": 100, "atr": 1, "rsi": 50},
+    )
+    position = strategy.position
+    assert position.fill_price_confirmed is confirmed
+    basis = 101.5 if confirmed else 100.0
+    assert position.best_price == position.entry_price == basis
+    assert position.tp_price == pytest.approx(0.90 * basis)
+    assert position.sl_price == pytest.approx(1.15 * basis)
+
+
 def test_ema20_entry_uses_effective_lots_from_requested_broker_quantity(monkeypatch):
     monkeypatch.setenv("BANKNIFTY_EMA20_REQUIRE_RSI_FALLING", "0")
     monkeypatch.setenv("BANKNIFTY_EMA20_LOTS", "30")
@@ -884,8 +911,12 @@ def test_ema20_exit_treats_error_status_as_failed_retryable(monkeypatch):
     assert strategy._exit_failure_count == 1
 
 
-def test_ema20_rehydrates_restored_position_and_exits_on_tp_after_restart(monkeypatch):
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+@pytest.mark.parametrize("price,tag", [(89.0, "EMA20_EXIT_TP"), (116.0, "EMA20_EXIT_SL")])
+def test_ema20_rehydrates_restored_position_and_exits_after_restart(monkeypatch, mode, price, tag):
     risk_manager = _make_restored_risk_manager(entry_price=100.0)
+    risk_manager.current_trade_mode = mode
+    risk_manager.open_positions = dict(risk_manager.restored_positions)
     mod, strategy = _make_strategy(
         monkeypatch,
         require_rsi_falling="0",
@@ -903,11 +934,12 @@ def test_ema20_rehydrates_restored_position_and_exits_on_tp_after_restart(monkey
     assert strategy.position.sl_price == pytest.approx(115.0)
     assert strategy.position.tp_price == pytest.approx(90.0)
 
-    strategy.on_tick("NG_ATM_CE_100", 89.0)
+    strategy.on_tick("NG_ATM_CE_100", price)
 
     assert strategy.position is None
     assert len(calls) == 1
-    assert calls[0]["order_req"].tag == "EMA20_EXIT_TP"
+    assert calls[0]["order_req"].tag == tag
+    assert calls[0]["order_req"].quantity == 1
     assert calls[0]["order_req"].symbol == "NATURALGAS20FEB26100CE"
 
 

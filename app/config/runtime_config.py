@@ -491,7 +491,10 @@ class RuntimeConfigProvider:
             merged.update(snapshot.strategy_overrides.get(str(strategy_id), {}))
         if not merged:
             return base_settings
-        if _trade_mode() == "LIVE":
+        # A rehearsal must reject the same protected overrides that would
+        # prevent the corresponding LIVE decision. Keep the actual audit scope.
+        mode = _trade_mode()
+        if mode in {"LIVE", "SHADOW"}:
             violations = _live_override_violations(
                 base_settings=base_settings,
                 overrides=merged,
@@ -519,7 +522,7 @@ class RuntimeConfigProvider:
                         actor="runtime-config-provider",
                         action="runtime_override_break_glass_allowed",
                         resource_type="runtime_config",
-                        resource_id="live",
+                        resource_id=mode.lower(),
                         before=before,
                         after=after,
                         metadata=audit_metadata,
@@ -529,14 +532,14 @@ class RuntimeConfigProvider:
                         actor="runtime-config-provider",
                         action="runtime_override_rejected",
                         resource_type="runtime_config",
-                        resource_id="live",
+                        resource_id=mode.lower(),
                         before=before,
                         after=after,
                         metadata=audit_metadata,
                     )
                     blocked_keys = ", ".join(sorted(violations))
                     raise ValueError(
-                        "LIVE runtime overrides require break-glass approval for "
+                        f"{mode} runtime overrides require break-glass approval for "
                         f"protected keys: {blocked_keys}"
                     )
         return RuntimeSettingsProxy(base_settings, merged)

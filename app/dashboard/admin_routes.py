@@ -1482,23 +1482,46 @@ def clear_position_record(
                 ),
             )
 
-    cleared = lifecycle.force_clear_position_record(
-        scope_key=payload.scope_key,
-        reason=payload.reason or "force_cleared_by_admin",
-    )
-    if cleared is None:
-        # Lost a race: record disappeared between get_position_record() and
-        # force_clear_position_record() — treat as already-cleared.
+    # During a mode change, force is never proof of a flat destination.
+    hub = getattr(runtime, "hub", None)
+    transitioning = broker_account_id in (getattr(hub, "mode_transition_blocks", {}) or {})
+    runner = hub.get_runner(broker_account_id) if transitioning else None
+    def verify_handoff():
+        from app.hub.mode_transition import virtual_clear_blocker
+
+        if payload.force or broker_evidence.get("status") != "flat":
+            raise HTTPException(status_code=409, detail="mode_change_requires_verified_flat")
+        try:
+            if (hub.get_runner(broker_account_id) is not runner
+                    or lifecycle.get_position_record(scope_key=payload.scope_key) != prior):
+                raise HTTPException(status_code=409, detail="mode_evidence_changed_during_clear")
+            blocker = virtual_clear_blocker(runtime, runner, prior)
+        except HTTPException:
+            raise
+        except Exception:
+            blocker = "mode_evidence_unavailable"
+        if blocker:
+            raise HTTPException(status_code=409, detail=blocker)
+
+    if transitioning:
+        verify_handoff()
+
+    def clear_memory():
+        return lifecycle.force_clear_position_record(
+            scope_key=payload.scope_key,
+            reason=payload.reason or "force_cleared_by_admin",
+        )
+
+    if not transitioning and clear_memory() is None:
         return {"status": "noop", "reason": "record_disappeared_between_lookup_and_clear"}
 
-    # Best-effort: also delete the matching position_ownership_ledger row
-    # so the next reconcile cycle starts from a clean slate. Failures here
-    # are non-fatal — the operator can re-run cleanup if needed.
+    # A handoff requires an already reconciled ledger and a durable write
+    # for the original generation before notifying strategy memory.
     ledger_deleted = 0
     try:
         from app.data.postgres import connect_with_retry, get_control_plane_dsn
 
-        with connect_with_retry(get_control_plane_dsn()) as conn:
+        with connect_with_retry(get_control_plane_dsn(), autocommit=False) as conn:
             # Persist the FLAT record immediately so a subsequent restart
             # cannot resurrect the prior state via load_position_records.
             with conn.cursor() as cur:
@@ -1510,15 +1533,19 @@ def clear_position_record(
                     "    state_reason = %s, "
                     "    last_reconciled_at = NOW(), "
                     "    updated_at = NOW() "
-                    "WHERE scope_key = %s",
-                    (payload.reason or "force_cleared_by_admin", payload.scope_key),
+                    "WHERE scope_key = %s AND position_id = %s AND tenant_id = %s AND account_id = %s "
+                    "AND opened_by_order_id = %s",
+                    (payload.reason or "force_cleared_by_admin", payload.scope_key,
+                     prior.position_id, prior.tenant_id, broker_account_id, prior.opened_by_order_id or ""),
                 )
+                if transitioning and cur.rowcount != 1:
+                    raise RuntimeError("position_generation_unverified")
                 # Drop the matching ownership ledger row if we can derive it
                 # from the position record's contract metadata. The contract
                 # key is stored as a tuple repr like "('NG', '2026-05-22',
                 # '255', 'CE', 'INTRADAY')" — we parse it loosely.
                 contract_text = str(prior.contract_key or "").strip()
-                if contract_text.startswith("(") and contract_text.endswith(")"):
+                if not transitioning and contract_text.startswith("(") and contract_text.endswith(")"):
                     try:
                         parts = [
                             p.strip().strip("'").strip('"')
@@ -1529,14 +1556,19 @@ def clear_position_record(
                                 "DELETE FROM position_ownership_ledger "
                                 "WHERE broker_account_id = %s AND underlying = %s "
                                 "AND expiry = %s AND strike = %s "
-                                "AND option_right = %s",
-                                (broker_account_id, parts[0], parts[1], parts[2], parts[3]),
+                                "AND option_right = %s AND product_type = %s AND tenant_id = %s",
+                                (broker_account_id, parts[0], parts[1], parts[2], parts[3],
+                                 parts[4], prior.tenant_id),
                             )
                             ledger_deleted = cur.rowcount or 0
                     except Exception:  # noqa: BLE001
                         # Parse failure is non-fatal.
                         pass
+            if transitioning:
+                verify_handoff()
             conn.commit()
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
         # Persistence failure does not roll back the in-memory clear; the
         # next periodic save_position_records cycle will sync FLAT to DB.
@@ -1549,6 +1581,15 @@ def clear_position_record(
             after={"error": repr(exc)},
             request_id=_request_id_from_request(request),
         )
+        if transitioning:
+            raise HTTPException(status_code=503, detail="virtual_position_clear_not_persisted") from None
+
+    if transitioning:
+        verify_handoff()
+        cleared = clear_memory()
+        if cleared is None:
+            raise HTTPException(status_code=409, detail="position_generation_changed")
+        lifecycle.notify_confirmed_flat(cleared)
 
     degraded_scope_recovery_attempted = False
     degraded_scope_recovered: bool | None = None
