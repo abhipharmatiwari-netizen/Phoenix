@@ -9,7 +9,7 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timezone, timedelta, time as dt_time
+from datetime import UTC, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
@@ -1323,7 +1323,7 @@ def _set_tick_flow_metrics(
 
 def _queue_market_tick(message, *, event_queue, tick_dispatcher, metrics, process_tick):
     """Keep the exchange, socket receipt and queue clocks separate."""
-    received_at = datetime.now(timezone.utc)
+    received_at = datetime.now(UTC)
     payload = dict(message)
     if isinstance(payload.get("ohlc"), dict):
         payload["ohlc"] = dict(payload["ohlc"])
@@ -1333,7 +1333,7 @@ def _queue_market_tick(message, *, event_queue, tick_dispatcher, metrics, proces
     if type(stamp) is not int or not 10**12 <= stamp < 10**13:
         metrics.inc_counter("stream_quote_rejected_total", labels={"reason": "invalid_timestamp"})
         return
-    quote_time = datetime.fromtimestamp(stamp / 1000, tz=timezone.utc)
+    quote_time = datetime.fromtimestamp(stamp / 1000, tz=UTC)
     upstream_ms = (received_at - quote_time).total_seconds() * 1000
     metrics.set_gauge("stream_tick_upstream_lag_ms", labels={"queue": "stream"}, value=upstream_ms)
     if quote_time > received_at:
@@ -1347,7 +1347,7 @@ def _queue_market_tick(message, *, event_queue, tick_dispatcher, metrics, proces
                                processing_lag_ms=queue_ms)
         process_tick(payload, quote_time=quote_time)
 
-    key = "%s:%s" % (payload.get("exchange_type") or "", payload.get("token") or "")
+    key = f"{payload.get('exchange_type') or ''}:{payload.get('token') or ''}"
     action = tick_dispatcher.submit(key, deliver, description="tick")
     _record_tick_throttle_action(metrics, action)
     _set_tick_flow_metrics(metrics, event_queue=event_queue, tick_dispatcher=tick_dispatcher)

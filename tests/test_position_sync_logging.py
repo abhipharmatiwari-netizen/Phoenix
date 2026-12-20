@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC
 
 import pytest
 
-from app.core.position_sync import sync_positions_with_broker
 import app.core.position_sync as position_sync
 from app.core.dashboard_bus import DashboardBus
+from app.core.position_sync import sync_positions_with_broker
 
 
 @pytest.fixture(autouse=True)
@@ -358,7 +359,8 @@ def test_sync_uses_directional_average_price_when_avgprice_missing():
 
 
 def test_poll_does_not_stamp_untimed_broker_ltp_as_a_new_market_tick(monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
+
     from app.core.dashboard_bus import DashboardBus
 
     bus = DashboardBus()
@@ -366,7 +368,7 @@ def test_poll_does_not_stamp_untimed_broker_ltp_as_a_new_market_tick(monkeypatch
     meta = {"NG_FUT": {"token": "65432", "symbol": "NATURALGAS26MAR26FUT",
                        "lot_size": 1250, "exchange": "MCX"}}
     bus.set_instrument_meta(meta)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     bus.record_tick("NG_FUT", 310, now - timedelta(hours=1))
     client = _OrderClient({"data": [{"symboltoken": "65432", "tradingsymbol": "NATURALGAS26MAR26FUT",
                                       "netqty": "-1250", "avgprice": "311", "ltp": "309", "exchange": "MCX"}]})
@@ -871,7 +873,7 @@ def test_recent_strategy_context_uses_explicit_broker_account_id():
 
 
 def test_unmapped_position_is_adopted_but_needs_a_timed_quote(monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     order_client = _OrderClient(
         {
@@ -914,7 +916,7 @@ def test_unmapped_position_is_adopted_but_needs_a_timed_quote(monkeypatch):
     assert instrument_meta["NATURALGAS24MAR26305CE"]["lot_size"] == 1250.0
     assert bus.get_last_price_for_instrument(symbol="NATURALGAS24MAR26305CE") is None
     assert bus.get_last_price_for_instrument(token="505130") is None
-    tick_time = datetime.now(timezone.utc)
+    tick_time = datetime.now(UTC)
     bus.record_tick("NATURALGAS24MAR26305CE", 26.1, tick_time)
     assert bus.get_last_price_for_instrument(symbol="NATURALGAS24MAR26305CE") == 26.1
     assert bus.get_last_price_for_instrument(token="505130") == 26.1

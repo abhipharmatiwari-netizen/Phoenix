@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any, Optional
 
 from app.brokers.backoff import BackoffState
@@ -501,7 +501,7 @@ class AccountRunner:
             self._verified_positions_at = 0.0
             result = await self._broker_client.get_positions()
             # Local snapshot receipt. Never use this as a market quote time.
-            received_at = datetime.now(timezone.utc)
+            received_at = datetime.now(UTC)
 
         if not isinstance(result, PositionsFetchResult):
             result = PositionsFetchResult(

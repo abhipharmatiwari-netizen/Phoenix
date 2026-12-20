@@ -1,13 +1,13 @@
 """Historical import and replay stay offline and avoid private identifiers."""
 
 import csv
-from datetime import date, datetime, timedelta, timezone
 import json
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from scripts.replay.capture_parity_session import capture
-from scripts.replay.replay_parity_session import isolated, replay, _read_only
+from scripts.replay.replay_parity_session import _read_only, isolated, replay
 
 
 def test_capture_does_not_export_config_secrets_or_identifiers(tmp_path):
@@ -18,10 +18,12 @@ def test_capture_does_not_export_config_secrets_or_identifiers(tmp_path):
         "process_start_ts": "2026-12-16T03:00:00Z", "trade_mode": "LIVE",
         "env_overrides": {"PRIVATE": "sensitive-fixture", "BANKNIFTY_EMA20_LOTS": "1"},
     }))
-    row = dict(created_at="2026-12-16T04:00:00Z", tenant_id="private_tenant",
-               broker_account_id="private_account", broker_order_id="private_id",
-               symbol="BANKNIFTY29DEC2663500CE", side="SELL", status="FILLED", quantity=30,
-               filled_quantity=30, average_price="967.55", execution_mode="SHADOW")
+    row = {
+        "created_at": "2026-12-16T04:00:00Z", "tenant_id": "private_tenant",
+        "broker_account_id": "private_account", "broker_order_id": "private_id",
+        "symbol": "BANKNIFTY29DEC2663500CE", "side": "SELL", "status": "FILLED", "quantity": 30,
+        "filled_quantity": 30, "average_price": "967.55", "execution_mode": "SHADOW",
+    }
     with (folder / "orders.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(row))
         writer.writeheader()
@@ -47,8 +49,8 @@ def test_capture_does_not_export_config_secrets_or_identifiers(tmp_path):
 
 
 def test_no_invented_fill_or_duplicate_order():
-    ts = datetime(2026, 12, 16, 5, tzinfo=timezone.utc)
-    row = dict(at=ts.isoformat(), order=1, mode="SHADOW", contract="C001CE", side="SELL", quantity=30)
+    ts = datetime(2026, 12, 16, 5, tzinfo=UTC)
+    row = {"at": ts.isoformat(), "order": 1, "mode": "SHADOW", "contract": "C001CE", "side": "SELL", "quantity": 30}
     order = dict(row, kind="order")
     fill = dict(row, kind="fill", price=12300)
     for events in ([order], [fill], [order, fill, fill], [order, dict(fill, mode="LIVE")],

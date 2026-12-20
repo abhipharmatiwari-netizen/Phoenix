@@ -1,7 +1,7 @@
 """Deterministic account valuation and risk checks with no real order transport."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -617,7 +617,9 @@ async def test_websocket_delay_through_valuation_and_exit_consumers(
     loss_case, monkeypatch, tmp_path, upstream_ms, queue_ms, accepted,
 ):
     import struct
+
     import requests
+
     from app.core.signal_metrics import get_labeled_metrics
     from app.runners import multi_instrument_stream as stream
     from app.runners.stream_event_queue import LatestPerKeyDispatcher, StreamEventQueue
@@ -694,7 +696,7 @@ def test_invalid_or_older_delivery_cannot_replace_a_verified_mark(quotes, monkey
     from app.core.signal_metrics import get_labeled_metrics
     from app.runners import multi_instrument_stream as stream
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     metrics = get_labeled_metrics()
     metrics.reset_for_tests()
     monkeypatch.setattr(stream, "dashboard_bus", quotes)

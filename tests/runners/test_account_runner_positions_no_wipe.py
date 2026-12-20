@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 
 from app.brokers.base import Position, ProductType
@@ -207,7 +207,7 @@ def test_position_freshness_uses_poll_receipt_before_valuation(monkeypatch):
 
     account = _dummy_account()
     store = StateStore()
-    receipt = datetime(2026, 12, 16, 5, tzinfo=timezone.utc)
+    receipt = datetime(2026, 12, 16, 5, tzinfo=UTC)
     now = [receipt - timedelta(seconds=2)]
 
     class DelayedBroker(_FlatBrokerClient):

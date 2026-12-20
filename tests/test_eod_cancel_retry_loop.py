@@ -71,7 +71,7 @@ class _RunningRunner:
 
 def _engine(*, retry_loop_enabled: bool, retry_on_no_eligible: bool) -> EODExitEngine:
     settings = SimpleNamespace(
-        default_time_zone="Asia/Calcutta",
+        default_time_zone="Asia/Kolkata",
         enable_eod_exit=True,
         eod_exit_time="15:20",
         eod_exit_retry_cutoff_time="15:30",
@@ -96,7 +96,7 @@ def _eod_exit_engine(
     retry_on_no_eligible: bool,
 ) -> EODExitEngine:
     settings = SimpleNamespace(
-        default_time_zone="Asia/Calcutta",
+        default_time_zone="Asia/Kolkata",
         enable_eod_exit=True,
         eod_exit_time="15:20",
         eod_exit_retry_cutoff_time="15:30",

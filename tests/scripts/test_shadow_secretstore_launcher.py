@@ -8,12 +8,11 @@ import yaml
 
 from scripts.ops import check_shadow_deployment as guard
 
-
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT = ("tenant-1", "A1")
 SHADOW = (*DEFAULT, "SHADOW")
 LIVE = (*DEFAULT, "LIVE")
-RUNNER = dict(tenant_id=DEFAULT[0], broker_account_id=DEFAULT[1], runtime_mode="SHADOW", is_running=True)
+RUNNER = {"tenant_id": DEFAULT[0], "broker_account_id": DEFAULT[1], "runtime_mode": "SHADOW", "is_running": True}
 
 
 @pytest.mark.parametrize(
@@ -63,7 +62,7 @@ def test_runtime_checks_all_stops_even_when_health_is_green(monkeypatch, stop):
     monkeypatch.setenv("HUB_DEFAULT_TENANT_ID", DEFAULT[0])
     monkeypatch.setenv("HUB_DEFAULT_BROKER_ACCOUNT_ID", DEFAULT[1])
     monkeypatch.setattr(Path, "read_text", lambda *a, **kw: "test-only")
-    identity = dict(tenant_id=DEFAULT[0], broker_account_id=DEFAULT[1])
+    identity = {"tenant_id": DEFAULT[0], "broker_account_id": DEFAULT[1]}
     replies = {
         "/admin/broker-accounts": {
             "broker_accounts": [dict(identity, enabled=True, trading_mode="SHADOW")]

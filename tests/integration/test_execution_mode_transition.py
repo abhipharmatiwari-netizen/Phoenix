@@ -1,6 +1,6 @@
 """Issue #404. No credentials, external databases, market feeds or broker calls."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
 import time
@@ -654,8 +654,8 @@ async def test_shadow_restart_quarantines_legacy_exposure(case, monkeypatch, pro
     monkeypatch.setenv("TRADE_MODE", "SHADOW")
     monkeypatch.setattr("app.hub.hub.create_broker_client", create_broker_client)
     path = case.shadow._state_path
-    row = dict(symbol=SYMBOL, quantity=-30, execution_mode="SHADOW", virtual=True)
-    payload = dict(version=2, tenant_id="t", broker_account_id="a", orders=[], positions=[row])
+    row = {"symbol": SYMBOL, "quantity": -30, "execution_mode": "SHADOW", "virtual": True}
+    payload = {"version": 2, "tenant_id": "t", "broker_account_id": "a", "orders": [], "positions": [row]}
     if problem == "tenant":
         del payload["tenant_id"]
     elif problem == "missing":
@@ -678,7 +678,7 @@ async def test_virtual_destination_cannot_erase_existing_live_owner(case):
     await change(case, "LIVE")
     runner = await arrive(case)
     key, _ = derive_contract_key(request())
-    scope = dict(tenant_id="t", broker_account_id="a", contract_key=key)
+    scope = {"tenant_id": "t", "broker_account_id": "a", "contract_key": key}
     case.position_ownership_store.apply_fill(**scope, strategy_id="ema20_strategy", signed_qty=-30)
     for _ in range(2):
         await poll(case)
@@ -698,7 +698,7 @@ async def test_late_reservation_prevents_checkpoint_commit(case, monkeypatch, so
         case.order_submission_outbox.reserve_submission(
             tenant_id="t", broker_account_id=account, strategy_id="ema20_strategy",
             submission_key="late", hub_order_id="hub", order_req=request(), contract_key=None,
-            ownership_strategy_id=None, created_at=datetime.now(timezone.utc),
+            ownership_strategy_id=None, created_at=datetime.now(UTC),
         )
         reason = blocker()
         assert reason == "unresolved_outbox"
@@ -753,7 +753,7 @@ async def test_eod_refresh_does_not_reopen_terminal_shadow_history(case, as_dict
     await change(case, "LIVE")
     runner = await arrive(case)
     await poll(case)
-    history = [dict(order_id=str(i), status="FILLED", execution_mode="SHADOW", virtual=True)
+    history = [{"order_id": str(i), "status": "FILLED", "execution_mode": "SHADOW", "virtual": True}
                for i in range(11)]
     book = history if as_dict else [SimpleNamespace(**row) for row in history]
     case.shadow.get_orders = AsyncMock(return_value=book)
@@ -766,7 +766,7 @@ async def test_eod_refresh_does_not_reopen_terminal_shadow_history(case, as_dict
     case.shadow.cancel_order.assert_not_awaited()
     # Keep unfamiliar and pending orders blocking. The refresh may never
     # promote such a row to terminal merely because it isn't cancellable.
-    other = dict(order_id="other", status="MODIFY PENDING", execution_mode="SHADOW", virtual=True)
+    other = {"order_id": "other", "status": "MODIFY PENDING", "execution_mode": "SHADOW", "virtual": True}
     book.append(other if as_dict else SimpleNamespace(**other))
     await runner.cancel_open_intraday_orders(refresh=True, statuses={"OPEN"})
     assert len(case.state_store.get_orders("a")) == 1
