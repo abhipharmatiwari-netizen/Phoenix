@@ -373,14 +373,16 @@ def test_ema20_on_tick_square_off_uses_strategy_clock(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
 @pytest.mark.parametrize("position_only", [False, True])
 @pytest.mark.parametrize(
     "exit_reason, exit_ltp",
     [("SL", 126.20), ("TRAIL", 86.0), ("GIVEBACK", 92.0)],
 )
 def test_ema20_manages_contract_after_option_label_changes(
-    monkeypatch, position_only, exit_reason, exit_ltp
+    monkeypatch, position_only, exit_reason, exit_ltp, mode
 ):
+    monkeypatch.setenv("TRADE_MODE", mode)
     mod = importlib.import_module(MODULE_PATH)
     entry_label = "NIFTY_ATM_CE_25700"
     symbol = "NIFTY08DEC2625700CE"
@@ -470,9 +472,11 @@ def test_ema20_manages_contract_after_option_label_changes(
         ("STALE", -1, ProductType.INTRADAY, "defer"),
     ],
 )
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
 def test_ema20_square_off_checks_broker_when_entry_label_is_missing(
-    monkeypatch, snapshot, qty, product, expected
+    monkeypatch, snapshot, qty, product, expected, mode
 ):
+    monkeypatch.setenv("TRADE_MODE", mode)
     mod, strategy = _make_strategy(monkeypatch, square_off_time="15:20")
     risk = _make_restored_risk_manager()
     risk.open_positions = risk.restored_positions.copy()

@@ -1,12 +1,13 @@
 """Exercise the effective settings at each consumer with synthetic inputs only."""
 
 import json
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
 from app.brokers.base import (
-    Balance, OrderPurpose, OrderRequest, OrderSide, OrderType, ProductType, TimeInForce,
+    Balance, OrderPurpose, OrderRequest, OrderSide, OrderType, Position, ProductType, TimeInForce,
 )
 from app.config import runtime_config
 from app.config.boot_config import StrategyValueResolver
@@ -136,6 +137,45 @@ def test_capital_limits_margin_and_account_sizing(settings, monkeypatch, policy)
     else:
         assert below.mode == "ENFORCE" and not below.allowed
         assert below.reason_code == "MARGIN_SHORT_OPTION"
+
+
+def test_deployed_capital_boundaries_and_incomplete_evidence(settings, monkeypatch):
+    """One-lot admission using sanitized December settings and synthetic balances."""
+    settings.capital_margin_short_option_per_lot = 200000
+    settings.capital_fail_closed_on_missing_state = True
+    settings.capital_fail_closed_on_missing_notional_price = True
+    monkeypatch.setenv("CAPITAL_MARGIN_CHECK_MODE", "enforce")
+    monkeypatch.setenv("CAPITAL_LIMITS_JSON", json.dumps({
+        "t:a": {"max_notional_per_order": 500000, "max_gross_exposure": 1000000},
+    }))
+    overrides(monkeypatch, settings={})
+    engine = capital_engine.CapitalEngine()
+    order = replace(short_entry(), quantity=30)
+
+    def check(available=200000, price=100, held=0, entry=order):
+        positions = [] if held == 0 else [Position("OTHER", -1, held, ProductType.INTRADAY)]
+        result = engine.evaluate_order(
+            "t", "a", "ema20", Balance(available=available, utilized=0, total=500000),
+            positions, entry, reference_price=price, instrument_meta={"kind": "CE"}, lot_size=30,
+        )
+        return result.allowed, result.reason_code
+
+    assert check() == (True, "CAPITAL_OK")
+    assert check(available=199999.99) == (False, "MARGIN_SHORT_OPTION")
+    # Isolate the order value cap from lot rounding with an exact 1-unit probe.
+    unit = replace(order, quantity=1)
+    assert check(available=500000, price=500000, entry=unit) == (True, "CAPITAL_OK")
+    assert check(available=500000, price=500000.01, entry=unit) == (False, "NOTIONAL")
+    assert check(held=997000) == (True, "CAPITAL_OK")
+    assert check(held=997000.01) == (False, "GROSS_EXPOSURE")
+    engine.get_config("t", "a").max_notional_per_order = 3.0
+    assert engine.suggest_order_quantity(tenant_id="t", broker_account_id="a", order=order,
+                                         lot_size=30, reference_price=0.10)[0] == 30
+    engine.get_config("t", "a").max_notional_per_order = 500000
+    for invalid in (None, float("nan"), float("inf")):
+        assert check(held=invalid) == (False, "MISSING_STATE")
+        assert check(available=invalid) == (False, "MISSING_STATE")
+        assert check(price=invalid) == (False, "MISSING_PRICE")
 
 
 @pytest.mark.parametrize("approval", ["absent", "expired", "valid"])

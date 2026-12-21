@@ -28,7 +28,7 @@ def _mock_pnl_engine(*, marked_total: float, realized):
     """Return a mock PnLEngine with preset cash and control PnL values."""
     eng = MagicMock()
     eng.get_current_total_pnl.return_value = marked_total
-    eng.get_session_realized_pnl.return_value = realized
+    eng.get_current_realized_pnl.return_value = realized
     return eng
 
 

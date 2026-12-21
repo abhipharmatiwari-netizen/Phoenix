@@ -1,20 +1,20 @@
 # Phoenix SHADOW and LIVE parity checklist
 
-[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 20 December 2026
+[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 21 December 2026
 
 A checked box records a verified result within the stated scope. Leave partial work unchecked. Check a phase gate only after its tasks pass together. For each update, add the test or sanitized observation to the evidence log. Local tests do not authorize deployment.
 
-## Progress on 20 December 2026
+## Progress on 21 December 2026
 
-**43 of 58 boxes checked.** The 15 open boxes include six phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**46 of 58 boxes checked.** The 12 open boxes include four phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
 | 0 · Baseline | 6/6 | Replayed retained records from 15–18 December. Exact exchange ticks were unavailable. |
 | 1 · Execution mode | 8/8 | Verified with isolated process restarts, broker doubles and a SHADOW recovery |
 | 2 · Valuation | 10/10 | Verified with decoded packets and controlled delays. Market-hour observation remains in Phase 8. |
-| 3 · Risk | 7/8 | Integrated boundaries, effective deployment settings and durable storage failures |
-| 4 · Lifecycle | 5/7 | External fills, end-of-day exits and recovery across restarts |
+| 3 · Risk | 8/8 | Matched decisions at the inspected limits and verified failure handling in isolated storage. |
+| 4 · Lifecycle | 7/7 | Verified external and virtual closes, ownership, re-entry and end-of-day recovery in paired database tests. |
 | 5 · Execution model | 1/4 | Margin utilization, price eligibility, depth and timing |
 | 6 · Comparison | 4/5 | CI enforcement and comparison across complete sessions |
 | 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
@@ -64,13 +64,14 @@ A checked box records a verified result within the stated scope. Leave partial w
 
 - [x] Enforce per-trade and open-lot caps in both modes. Check exit direction, reducible quantity and product evidence.
 - [x] Compare effective strategy, YAML, runtime and account overrides for sizing, capital, margin and risk limits.
-  - [Paired synthetic inputs](../tests/integration/test_mode_settings_parity.py) cover EMA20 lots, underlying caps, account resizing, short-option margin, override approvals and the separate stream and Hub daily loss sources. Reconcile actual deployed values during the sanitized session replay.
+  - [Paired inputs](../tests/integration/test_mode_settings_parity.py) cover sizing, caps, resizing, margin, approvals and loss sources. [Read-only deployment checks](<SHADOW-LIVE Parity Roadmap.md#phase-3-risk-verification-on-20-december-2026>) established the current baseline. Historical override coverage remains limited.
 - [x] Exercise ₹2,499.99 and ₹2,500 drawdown from zero and positive peaks with realized and floating results in each mode.
-- [x] Compare daily-loss decisions at ₹4,999.99 and ₹5,000 against a ₹5,000 test limit for realized and floating P&L.
+- [x] Compare realized and floating losses one paisa below and at both the ₹5,000 example and the ₹10,000 deployed limit.
 - [x] Test profit-lock and position-trailing activation, peak updates, exact floor and one-paise giveback breach using identical inputs to the two decision functions.
-- [x] Verify account and position peak recovery across manager restarts in both modes. Compare EMA20 stop and target decisions with matched inputs. SHADOW tests use temporary files and LIVE tests use a PostgreSQL backend double.
+- [x] Verify account and position peak recovery across manager restarts in both modes. Compare [EMA20 stop and target decisions](../tests/integration/test_ema20_mode_replay.py) with matched inputs. Recovery tests use temporary SHADOW files and an isolated PostgreSQL cluster for LIVE-mode logic.
 - [x] Combine EMA20 stop, trailing, account loss, profit lock and session close on the reversal. Compare first exit, reason, quantity, duplicate suppression and kill-switch state across five prescribed orderings per mode.
-- [ ] **Phase gate** — Match decisions at every boundary and preserve all LIVE safeguards, including failure handling for missing data and durable storage.
+- [x] **Phase gate** — Match decisions at every boundary and preserve all LIVE safeguards, including failure handling for missing data and durable storage.
+  - [Combined protection tests](../tests/integration/test_shadow_live_parity.py) verify strict entry and adjustment checks, protective exits, exact decimal thresholds and a single cover under competing exits. [Storage tests](../tests/integration/test_mode_checkpoint_postgres.py) verify failure propagation, retry and restart. No real broker orders were sent.
 
 ## Phase 4 · Order lifecycle
 
@@ -80,8 +81,10 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Compare submission, acknowledgement, pending, fill, exit, flat and re-entry for both modes. Reconcile virtual positions using the virtual adapter.
 - [x] Compare insufficient margin, rejection, delay, partial and late fills, cancel races, retries, duplicate and out-of-order reports.
   - The [paired order replay](../tests/integration/test_order_lifecycle_parity.py) polls both order books, reconciles positions and covers a cancel before and at the scheduled execution. The [EMA20 test](../tests/integration/test_ema20_mode_replay.py) covers a one-paisa margin shortfall, a missing quote after approval and a repeated exit after flat. LIVE responses are scripted. Race order is deterministic.
-- [ ] Compare external fills, ownership, end-of-day exits and restart. Confirm coverage of [#403](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/403) and #405 with matched inputs.
-- [ ] **Phase gate** — Apply each fill exactly once without phantom positions or duplicate exits, including after restart.
+- [x] Compare external fills, ownership, end-of-day exits and restart. Confirm coverage of [#403](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/403) and #405 with matched inputs.
+  - [EMA20 label changes](../tests/strategies/test_ema20_strategy.py) and [PostgreSQL restart cases](../tests/integration/test_mode_checkpoint_postgres.py) cover both modes. SHADOW ignores manual broker orders and accepts equivalent virtual covers.
+- [x] **Phase gate** — Apply each fill exactly once without phantom positions or duplicate exits, including after restart.
+  - [Phase 4 evidence](<SHADOW-LIVE Parity Roadmap.md#phase-4-lifecycle-verification-on-21-december-2026>) covers transaction failures, stale reports and pending end-of-day exits. The tests use isolated stores and broker doubles.
 
 ## Phase 5 · Virtual execution model
 
@@ -125,6 +128,8 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 | Date | Scope | Evidence |
 | --- | --- | --- |
+| 21 Dec 2026 | Phase 4 lifecycle | All four paired PostgreSQL cases passed. A ledger failure and a failure after the outbox update both rolled back. Recovery sent no replacement order. Each mode booked four #405 trades, realized ₹762 and sent one end-of-day cover. The manual and equivalent virtual closes each realized ₹200. |
+| 20 Dec 2026 | Phase 3 risk gate | 166 focused checks passed within the local CI selection of 3,175 passes and 19 skips. All 17 opt-in database tests passed separately. Two strategy identifier cases had no parameters. Both modes matched across five exit orderings at two sets of thresholds. Read-only checks confirmed the deployed loss and capital settings. The backend was left unchanged. |
 | 20 Dec 2026 | Phase 0 historical replay | Two identical captures of 6,882 events. The [replay](../scripts/replay/replay_parity_session.py) matched 17 fills and reproduced 519 zero heartbeats. Recent bar closes gave nonzero estimates for 61. The remaining 458 lacked sufficient evidence. |
 | 20 Dec 2026 | Phase 2 valuation | Both modes rejected a packet delayed 119 seconds upstream and 2 seconds in the queue against a 120-second limit. A packet delayed 300 ms upstream and 200 ms locally passed valuation and the simulated fill check. |
 | 20 Dec 2026 | Phase 1 completion | 517 selected regression checks and 11 isolated PostgreSQL tests passed. The [recovery procedure](<SHADOW-LIVE Parity Roadmap.md#phase-1-recovery-and-verification-on-20-december>) preserved the 11 virtual orders and verified the SHADOW checkpoint, safety status and readiness. Full release validation remains in Phase 8. |

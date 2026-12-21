@@ -152,6 +152,15 @@ def _normalize_record(record: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def insert_confirmed_fill(conn, record: Dict[str, Any]) -> None:
+    """A ledger conflict without a processed marker must never rebook P&L."""
+    payload = _normalize_record(record)
+    if not payload["trade_id"] or not payload["broker_account_id"] or not payload["trade_time"]:
+        raise ValueError("Fill identity or timestamp missing")
+    if conn.execute(_INSERT, payload).rowcount != 1:
+        raise RuntimeError("Trade already exists without its processed marker")
+
+
 def insert_trade_postgres(record: Dict[str, Any], *, dsn: Optional[str] = None) -> bool:
     """Insert one trade row. Returns True on success, False on any failure
     (failures are logged at WARNING level)."""

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from datetime import datetime, timezone, timedelta, date
+from app.core.amounts import amount_at_least
 from app.core.dashboard_bus import dashboard_bus
 from app.core.identifiers import BrokerAccountId, TenantId
 from app.core.maintenance import MaintenanceManager
@@ -2853,23 +2854,23 @@ class RiskManager:
             return False
         loss_limit = abs(float(self.max_daily_loss or 0.0))
         drawdown_limit = abs(float(self.max_intraday_drawdown or 0.0))
-        if loss_limit > 0.0 and daily_realized <= -loss_limit:
+        if loss_limit > 0.0 and amount_at_least(-daily_realized, loss_limit):
             return False
         if (
             self._include_unrealized_in_kill_switch
             and loss_limit > 0.0
-            and last_total <= -loss_limit
+            and amount_at_least(-last_total, loss_limit)
         ):
             return False
         if (
             drawdown_limit > 0.0
-            and max(0.0, daily_peak - daily_realized) >= drawdown_limit
+            and amount_at_least(max(0.0, daily_peak - daily_realized), drawdown_limit)
         ):
             return False
         if (
             self._include_unrealized_in_kill_switch
             and drawdown_limit > 0.0
-            and max(0.0, daily_total_peak - last_total) >= drawdown_limit
+            and amount_at_least(max(0.0, daily_total_peak - last_total), drawdown_limit)
         ):
             return False
         return True
@@ -3219,21 +3220,21 @@ class RiskManager:
 
             loss_limit = abs(float(self.max_daily_loss or 0.0))
             drawdown_limit = abs(float(self.max_intraday_drawdown or 0.0))
-            realized_loss_hit = loss_limit > 0.0 and realized_pnl <= -loss_limit
+            realized_loss_hit = loss_limit > 0.0 and amount_at_least(-realized_pnl, loss_limit)
             floating_loss_hit = (
                 self._include_unrealized_in_kill_switch
                 and loss_limit > 0.0
                 and total_pnl is not None
-                and total_pnl <= -loss_limit
+                and amount_at_least(-total_pnl, loss_limit)
             )
             realized_drawdown_hit = (
-                drawdown_limit > 0.0 and realized_drawdown >= drawdown_limit
+                drawdown_limit > 0.0 and amount_at_least(realized_drawdown, drawdown_limit)
             )
             floating_drawdown_hit = (
                 self._include_unrealized_in_kill_switch
                 and drawdown_limit > 0.0
                 and total_drawdown is not None
-                and total_drawdown >= drawdown_limit
+                and amount_at_least(total_drawdown, drawdown_limit)
             )
             should_activate = not self.kill_switch_activated and (
                 realized_loss_hit
@@ -4811,7 +4812,7 @@ class RiskManager:
         if (
             not is_closing
             and self.day_loss_limit > 0
-            and self.realized_pnl <= -abs(self.day_loss_limit)
+            and amount_at_least(-self.realized_pnl, abs(self.day_loss_limit))
         ):
             logger.warning(
                 "%s Day loss limit reached (limit=%.2f, realized=%.2f); blocking new entries",

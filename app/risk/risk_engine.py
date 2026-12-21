@@ -9,10 +9,12 @@ Current behavior:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from app.brokers.base import OrderPurpose, OrderRequest
+from app.core.amounts import amount_at_least
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
@@ -104,15 +106,17 @@ class RiskEngine:
         max_daily_loss: float,
         reason: str,
         is_exit_order: bool,
-        is_risk_reducing: bool,
+        is_adjustment: bool,
         incomplete_valuation: bool = False,
     ) -> tuple[bool, str]:
-        order_kind = "exit" if is_exit_order else ("adjust" if is_risk_reducing else "entry")
+        order_kind = "exit" if is_exit_order else ("adjust" if is_adjustment else "entry")
         strict_fail_closed = bool(
             getattr(settings, "risk_fail_closed_on_missing_pnl", False)
         )
         if strict_fail_closed or incomplete_valuation:
-            allowed = bool(is_exit_order or is_risk_reducing)
+            # ADJUST can also increase exposure. The purpose alone is no
+            # evidence of a reduction. Preserve the dedicated exit path.
+            allowed = is_exit_order
             resolved_reason = (
                 "missing_pnl_fail_closed_exit_allowed"
                 if allowed
@@ -133,7 +137,7 @@ class RiskEngine:
                 reason=resolved_reason,
                 missing_pnl_reason=reason,
                 order_kind=order_kind,
-                risk_reducing=is_risk_reducing,
+                risk_reducing=is_exit_order,
             )
             return allowed, resolved_reason
         fail_open = bool(getattr(settings, "risk_fail_open_on_missing_pnl", False))
@@ -155,7 +159,7 @@ class RiskEngine:
             allowed=allowed,
             reason=resolved_reason,
             order_kind=order_kind,
-            risk_reducing=is_risk_reducing,
+            risk_reducing=is_exit_order,
         )
         return allowed, resolved_reason
 
@@ -175,10 +179,7 @@ class RiskEngine:
         )
         cfg = self.get_config(tenant_id, broker_account_id)
         is_exit_order = bool(getattr(order, "is_exit_order", False))
-        is_risk_reducing = (
-            is_exit_order
-            or getattr(order, "purpose", None) == OrderPurpose.ADJUST
-        )
+        is_adjustment = getattr(order, "purpose", None) == OrderPurpose.ADJUST
 
         if not bool(getattr(settings, "risk_enable_daily_loss", False)):
             decision = True, "daily_loss_guard_disabled"
@@ -261,21 +262,32 @@ class RiskEngine:
                     settings=settings, tenant_id=tenant_id, broker_account_id=broker_account_id,
                     strategy_id=strategy_id, max_daily_loss=guard_limit,
                     reason="open_position_mark_unavailable", is_exit_order=is_exit_order,
-                    is_risk_reducing=is_risk_reducing, incomplete_valuation=True,
+                    is_adjustment=is_adjustment, incomplete_valuation=True,
                 )
 
         realized = None
         total = None
-        if self._pnl_engine is not None:
-            realized = self._pnl_engine.get_current_realized_pnl(
-                tenant_id=tenant_id,
-                broker_account_id=broker_account_id,
-                strategy_id=None,
-            )
-            total = self._pnl_engine.get_current_total_pnl(
-                tenant_id=tenant_id,
-                broker_account_id=broker_account_id,
-                strategy_id=None,
+        try:
+            if self._pnl_engine is not None:
+                realized = self._pnl_engine.get_current_realized_pnl(
+                    tenant_id=tenant_id, broker_account_id=broker_account_id, strategy_id=None,
+                )
+                if include_unrealized:
+                    total = self._pnl_engine.get_current_total_pnl(
+                        tenant_id=tenant_id, broker_account_id=broker_account_id, strategy_id=None,
+                    )
+            evidence = [realized, guard_realized_value]
+            if include_unrealized:
+                evidence.extend((total, guard_total_value, guard_unrealized_value))
+            if any(v is not None and not math.isfinite(v) for v in evidence):
+                raise ValueError("Non-finite account risk evidence")
+        except Exception as exc:
+            logger.error("Risk snapshot unavailable (%s)", type(exc).__name__)
+            return self._missing_pnl_decision(
+                settings=settings, tenant_id=tenant_id, broker_account_id=broker_account_id,
+                strategy_id=strategy_id, max_daily_loss=float(max_daily_loss),
+                reason="invalid_or_unreadable_pnl", is_exit_order=is_exit_order,
+                is_adjustment=is_adjustment, incomplete_valuation=True,
             )
 
         if (
@@ -299,7 +311,7 @@ class RiskEngine:
                 max_daily_loss=float(max_daily_loss),
                 reason=missing_reason,
                 is_exit_order=is_exit_order,
-                is_risk_reducing=is_risk_reducing,
+                is_adjustment=is_adjustment,
             )
 
         if include_unrealized and guard_total_value is None and total is None:
@@ -311,7 +323,7 @@ class RiskEngine:
                 max_daily_loss=float(max_daily_loss),
                 reason="pnl_snapshot_unavailable",
                 is_exit_order=is_exit_order,
-                is_risk_reducing=is_risk_reducing,
+                is_adjustment=is_adjustment,
             )
 
         realized_value: Optional[float] = None
@@ -367,10 +379,22 @@ class RiskEngine:
                 max_daily_loss=float(max_daily_loss),
                 reason=missing_reason,
                 is_exit_order=is_exit_order,
-                is_risk_reducing=is_risk_reducing,
+                is_adjustment=is_adjustment,
             )
 
-        allowed = comparison_value > -abs(float(max_daily_loss))
+        if not math.isfinite(float(max_daily_loss)):
+            return False, "invalid_daily_loss_limit"
+        allowed = not amount_at_least(-comparison_value, abs(float(max_daily_loss)))
+        # The stream snapshot can veto an entry independently. It cannot
+        # substitute for a lost or stale Hub snapshot under strict policy.
+        if (allowed and getattr(settings, "risk_fail_closed_on_missing_pnl", False)
+                and (realized is None or (include_unrealized and total is None))):
+            return self._missing_pnl_decision(
+                settings=settings, tenant_id=tenant_id, broker_account_id=broker_account_id,
+                strategy_id=strategy_id, max_daily_loss=float(max_daily_loss),
+                reason="pnl_snapshot_unavailable", is_exit_order=is_exit_order,
+                is_adjustment=is_adjustment,
+            )
         reason = "risk_ok"
         if not allowed:
             reason = (

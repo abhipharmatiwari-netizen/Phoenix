@@ -27,7 +27,6 @@ from app.core.execution_mode import mixed_shadow, process_trade_mode
 from app.core.feature_flags import load_stability_feature_flags
 from app.core.identifiers import (
     BrokerAccountId,
-    HubOrderId,
     HubOrderKey,
     StrategyId,
     TenantId,
@@ -48,6 +47,7 @@ from app.orders.order_state import (
 from app.orders.position_ownership import ContractKey, PositionOwnershipStore
 from app.orders.trade_processed_store import (
     InMemoryProcessedTradeStore,
+    PostgresProcessedTradeStore,
     ProcessedTradeStore,
     build_processed_trade_store,
 )
@@ -431,6 +431,11 @@ class OrderLifecycleService:
                 return active_orders, "broker_snapshot"
             return snapshot, "broker_snapshot"
         return self._state_store.get_orders(broker_account_id), "broker_snapshot"
+
+    @property
+    def uses_postgres_fill_booking(self) -> bool:
+        return (isinstance(self._processed_store, PostgresProcessedTradeStore)
+                and isinstance(self._pnl_engine, PnLEngine) and self._pnl_engine.uses_postgres)
 
     def register_submission(
         self,
@@ -1759,11 +1764,14 @@ class OrderLifecycleService:
         terminal_status: str,
         recovery_action: Optional[str] = None,
         updated_at: Optional[datetime] = None,
+        connection=None,
+        fill_dsn: Optional[str] = None,
     ) -> None:
         if self._submission_outbox is None:
             return
         try:
-            self._submission_outbox.mark_terminal_by_broker_order(
+            transaction = {} if connection is None else {"connection": connection, "fill_dsn": fill_dsn}
+            record = self._submission_outbox.mark_terminal_by_broker_order(
                 tenant_id=ctx.tenant_id,
                 strategy_id=ctx.strategy_id,
                 hub_order_id=ctx.hub_order_id,
@@ -1772,8 +1780,13 @@ class OrderLifecycleService:
                 terminal_status=terminal_status,
                 updated_at=(updated_at or self._clock.now_utc()),
                 recovery_action=recovery_action,
+                **transaction,
             )
+            if connection is not None and record is None:
+                raise RuntimeError("No unique outbox submission for confirmed fill")
         except Exception:
+            if connection is not None:
+                raise
             logger.exception(
                 "OrderLifecycleService: outbox terminal update failed for broker_order_id=%s",
                 broker_order_id,
@@ -2119,20 +2132,49 @@ class OrderLifecycleService:
             transition_source=transition_source,
         )
 
-        try:
-            claimed = self._processed_store.claim_processed(
-                tenant_id=ctx.tenant_id,
-                broker_account_id=ctx.broker_account_id,
-                strategy_id=ctx.strategy_id,
-                broker_order_id=broker_order_id,
-                hub_order_id=ctx.hub_order_id,
-                symbol=ctx.symbol,
-                side=ctx.side,
-                processed_at=trade_time,
+        mode = ctx.execution_mode or process_trade_mode()
+        pnl_strategy_id = ctx.ownership_strategy_id or ctx.strategy_id
+        canonical_hub_order_id = make_hub_order_id(HubOrderKey(
+            tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+            broker_order_id=broker_order_id,
+        ))
+        atomic = self.uses_postgres_fill_booking and not mixed_shadow(mode)
+        atomic_outbox = atomic and isinstance(self._submission_outbox, PostgresOrderSubmissionOutbox)
+
+        def finalize(connection=None, fill_dsn=None):
+            self._mark_outbox_terminal(
+                ctx=ctx, broker_order_id=broker_order_id,
+                terminal_status=str(terminal_status or lifecycle_state.value),
+                recovery_action=transition_source, updated_at=trade_time,
+                connection=connection, fill_dsn=fill_dsn,
             )
+
+        try:
+            if atomic:
+                self._maybe_infer_exit_from_sign(ctx, fill_qty_hint=int(filled_qty))
+                claimed = self._processed_store.claim_and_book(
+                    pnl=self._pnl_engine, broker_order_id=broker_order_id,
+                    hub_order_id=ctx.hub_order_id, execution_mode=mode,
+                    ledger_hub_order_id=str(canonical_hub_order_id),
+                    finalize=finalize if atomic_outbox else None,
+                    event=TradeEvent(
+                        tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+                        strategy_id=pnl_strategy_id, symbol=ctx.symbol,
+                        qty=filled_qty if ctx.side == "BUY" else -filled_qty,
+                        price=price, trade_time=trade_time, fees=fees,
+                        product_type=ctx.product_type, reduce_only=self._is_exit_like(ctx),
+                    ),
+                )
+            else:
+                claimed = self._processed_store.claim_processed(
+                    tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+                    strategy_id=ctx.strategy_id, broker_order_id=broker_order_id,
+                    hub_order_id=ctx.hub_order_id, symbol=ctx.symbol, side=ctx.side,
+                    processed_at=trade_time,
+                )
         except Exception:
             logger.exception(
-                "OrderLifecycleService: durable marker check failed for broker_order_id=%s",
+                "OrderLifecycleService: durable fill claim or booking failed for broker_order_id=%s",
                 broker_order_id,
             )
             # Leave the submission pending for reconciliation. The LIVE router
@@ -2141,13 +2183,8 @@ class OrderLifecycleService:
 
         self._mark_processed(order_key, processed_at=trade_time)
         self._invalidate_account_snapshot_cache(ctx.broker_account_id)
-        self._mark_outbox_terminal(
-            ctx=ctx,
-            broker_order_id=broker_order_id,
-            terminal_status=str(terminal_status or lifecycle_state.value),
-            recovery_action=transition_source,
-            updated_at=trade_time,
-        )
+        if not atomic_outbox:
+            finalize()
         if not claimed:
             self._contexts.pop(order_key, None)
             return
@@ -2213,21 +2250,9 @@ class OrderLifecycleService:
                     broker_order_id,
                 )
 
-        try:
-            canonical_hub_order_id: Optional[HubOrderId] = make_hub_order_id(
-                HubOrderKey(
-                    tenant_id=ctx.tenant_id,
-                    broker_account_id=ctx.broker_account_id,
-                    broker_order_id=broker_order_id,
-                )
-            )
-        except Exception:
-            canonical_hub_order_id = HubOrderId(ctx.hub_order_id)
-
-        pnl_strategy_id = ctx.ownership_strategy_id or ctx.strategy_id
         record = build_trade_record_from_fill(
             trade_id=broker_order_id,
-            hub_order_id=str(canonical_hub_order_id or ctx.hub_order_id),
+            hub_order_id=str(canonical_hub_order_id),
             tenant_id=ctx.tenant_id,
             broker_account_id=ctx.broker_account_id,
             strategy_id=pnl_strategy_id,
@@ -2247,7 +2272,6 @@ class OrderLifecycleService:
             entry_time=None,
             exit_time=None,
         )
-        mode = ctx.execution_mode or process_trade_mode()
         bq_row = None
         try:
             bq_row = trade_record_to_bq_row(record)
@@ -2294,7 +2318,7 @@ class OrderLifecycleService:
         # ON CONFLICT DO NOTHING handles duplicate fill notifications.
         try:
             from app.data.trade_store_postgres import insert_trade_postgres
-            if bq_row is not None:
+            if bq_row is not None and not atomic:
                 pg_record = dict(bq_row)
                 pg_record.update(execution_mode=mode, virtual=mode == "SHADOW")
                 insert_trade_postgres(pg_record)
@@ -2307,20 +2331,15 @@ class OrderLifecycleService:
         if self._pnl_engine is not None and not mixed_shadow(mode):
             signed_qty = filled_qty if ctx.side == "BUY" else -filled_qty
             try:
-                self._pnl_engine.on_trade(
-                    TradeEvent(
-                        tenant_id=ctx.tenant_id,
-                        broker_account_id=ctx.broker_account_id,
-                        strategy_id=pnl_strategy_id,
-                        symbol=ctx.symbol,
-                        qty=signed_qty,
-                        price=price,
-                        trade_time=trade_time,
-                        fees=fees,
-                        product_type=ctx.product_type,
-                        reduce_only=self._is_exit_like(ctx),
+                if not atomic:
+                    self._pnl_engine.on_trade(
+                        TradeEvent(
+                            tenant_id=ctx.tenant_id, broker_account_id=ctx.broker_account_id,
+                            strategy_id=pnl_strategy_id, symbol=ctx.symbol, qty=signed_qty,
+                            price=price, trade_time=trade_time, fees=fees,
+                            product_type=ctx.product_type, reduce_only=self._is_exit_like(ctx),
+                        )
                     )
-                )
             except Exception:
                 logger.exception(
                     "OrderLifecycleService: PnL update failed for broker_order_id=%s",

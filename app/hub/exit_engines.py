@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.config.settings import Settings
+from app.core.amounts import amount_at_least
 from app.core.clock import IClock, SystemClock
 from app.core.dashboard_bus import dashboard_bus
 from app.core.execution_mode import mixed_shadow, process_trade_mode
@@ -821,11 +822,15 @@ class ProfitSweepEngine:
                 if is_paper and getattr(self.settings, "profit_daily_target_paper", None):
                     daily_target = getattr(self.settings, "profit_daily_target_paper")
 
-            total_pnl = self.pnl_engine.get_current_realized_pnl(
-                tenant_id=tenant_id,
-                broker_account_id=broker_account_id,
-            )
-            if total_pnl is None:
+            try:
+                total_pnl = self.pnl_engine.get_current_realized_pnl(
+                    tenant_id=tenant_id,
+                    broker_account_id=broker_account_id,
+                )
+                if total_pnl is None or not math.isfinite(total_pnl):
+                    continue
+            except Exception as exc:
+                logger.error("SIMPLE profit snapshot unavailable (%s)", type(exc).__name__)
                 continue
 
             signal_valid = None
@@ -841,21 +846,26 @@ class ProfitSweepEngine:
             peak_total_pnl = None
 
             if not getattr(self.settings, "profit_lock_enabled", True):
-                if total_pnl < daily_target:
+                if not amount_at_least(total_pnl, daily_target):
                     continue
             else:
-                lock_decision = self.profit_lock_manager.evaluate(
-                    tenant_id=tenant_id,
-                    broker_account_id=broker_account_id,
-                    total_pnl=total_pnl,
-                    target=daily_target,
-                    giveback_pct=float(getattr(self.settings, "profit_lock_giveback_pct", 0.1)),
-                    signal_valid=signal_valid,
-                    require_signal=bool(getattr(self.settings, "profit_lock_require_signal", True)),
-                    exit_cooldown_seconds=float(
-                        getattr(self.settings, "profit_lock_exit_cooldown_seconds", 30.0)
-                    ),
-                )
+                try:
+                    lock_decision = self.profit_lock_manager.evaluate(
+                        tenant_id=tenant_id,
+                        broker_account_id=broker_account_id,
+                        total_pnl=total_pnl,
+                        target=daily_target,
+                        giveback_pct=float(getattr(self.settings, "profit_lock_giveback_pct", 0.1)),
+                        signal_valid=signal_valid,
+                        require_signal=bool(getattr(self.settings, "profit_lock_require_signal", True)),
+                        exit_cooldown_seconds=float(
+                            getattr(self.settings, "profit_lock_exit_cooldown_seconds", 30.0)
+                        ),
+                    )
+                except Exception as exc:
+                    # Skip only the affected account. No sweep may use an unverified peak.
+                    logger.error("SIMPLE profit lock unavailable (%s)", type(exc).__name__)
+                    continue
 
                 if not lock_decision.lock_active:
                     continue

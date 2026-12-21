@@ -106,8 +106,15 @@ def exercise_backend(db, archive):
                     lines = docker("logs", container).splitlines()
                     diagnostics = [s for s in lines if re.fullmatch(r"probe [\w.]+ [\w.]+ [0-9]+", s)]
                     raise RuntimeError(f"boot {boot} stopped {diagnostics[-6:]}")
-                status = docker("exec", container, "python", "-I", "-B", PROBE,
-                                "--probe", str(boot), timeout=10)
+                try:
+                    status = docker("exec", container, "python", "-I", "-B", PROBE,
+                                    "--probe", str(boot), timeout=10)
+                except RuntimeError:
+                    # Startup can fail between inspect and exec. Surface the
+                    # sanitized startup diagnostics on the next iteration.
+                    if docker("inspect", "--format", "{{.State.Running}}", container) == "true":
+                        raise
+                    continue
                 if status == "PASS":
                     print(f"Boot {boot} passed HTTP health, readiness, SHADOW orders, positions and fees")
                     break
@@ -176,7 +183,13 @@ async def verify(boot):
         assert store.get_balance("smoke").available == 100000 - row.fees
     finally:
         runner._release_positions_key()
-    assert row.virtual and row.execution_mode == "SHADOW" and row.order_id == "SHADOW-smoke-00000001"
+    assert row.virtual and row.execution_mode == "SHADOW"
+    assert re.fullmatch(r"SHADOW-smoke-00000001-[0-9a-f]{32}", row.order_id)
+    identity = Path("/tmp/first-shadow-order-id")
+    if boot == 1:
+        identity.write_text(row.order_id)
+    else:
+        assert row.order_id == identity.read_text()
     expected = ("PARTIALLY_FILLED", 30, 100, 5) if boot == 1 else ("FILLED", 60, 105, 8)
     assert (row.status, row.filled_quantity, row.average_price, row.fees) == expected
     assert (position.quantity, position.avg_price) == (-row.filled_quantity, row.average_price)

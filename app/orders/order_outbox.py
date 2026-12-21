@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -299,6 +300,13 @@ def _outbox_status_from_response(response: OrderResponse) -> str:
     if status in _TERMINAL_NON_FILL_STATUSES:
         return OUTBOX_STATUS_TERMINAL_NON_FILL
     return OUTBOX_STATUS_ACKED
+
+
+def response_needs_booking(response: OrderResponse) -> bool:
+    status = _outbox_status_from_response(response)
+    return status == OUTBOX_STATUS_TERMINAL_FILL or (
+        status == OUTBOX_STATUS_TERMINAL_NON_FILL and (response.filled_quantity or 0) > 0
+    )
 
 
 def _outbox_status_from_terminal_status(status: str) -> str:
@@ -876,6 +884,7 @@ class PostgresOrderSubmissionOutbox:
         response: OrderResponse,
         updated_at: datetime,
         recovery_action: Optional[str] = None,
+        await_fill_booking: bool = False,
     ) -> OrderOutboxRecord:
         sql = f"""
             UPDATE {self._table}
@@ -890,8 +899,13 @@ class PostgresOrderSubmissionOutbox:
               AND strategy_id = %(strategy_id)s
               AND submission_key = %(submission_key)s
         """
+        status = _outbox_status_from_response(response)
+        if await_fill_booking and response_needs_booking(response):
+            # Keep the real terminal response for restart. ACKED is observed
+            # again by recovery but can never be sent back to the adapter.
+            status = OUTBOX_STATUS_ACKED
         payload = {
-            "status": _outbox_status_from_response(response),
+            "status": status,
             "updated_at": _to_utc(updated_at),
             "broker_order_id": str(response.broker_order_id or "").strip() or None,
             "broker_response_json": json.dumps(_serialize_order_response(response)),
@@ -961,6 +975,8 @@ class PostgresOrderSubmissionOutbox:
         terminal_status: str,
         updated_at: datetime,
         recovery_action: Optional[str] = None,
+        connection=None,
+        fill_dsn: Optional[str] = None,
     ) -> Optional[OrderOutboxRecord]:
         # Historical virtual books can reuse a broker ID. One terminal
         # report must never rewrite a different submission's history.
@@ -1011,7 +1027,9 @@ class PostgresOrderSubmissionOutbox:
             "broker_account_id": str(broker_account_id),
             "broker_order_id": str(broker_order_id or "").strip(),
         }
-        with self._conn() as conn:
+        if connection is not None and fill_dsn != self._dsn:
+            raise RuntimeError("Fill marker and outbox databases differ")
+        with (self._conn() if connection is None else nullcontext(connection)) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, payload)
                 row = cur.fetchone()

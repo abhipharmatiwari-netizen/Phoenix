@@ -264,6 +264,38 @@ def test_db_outage_treats_all_as_phoenix_placed(monkeypatch):
     assert pnl.events == []
 
 
+def test_outbox_configuration_error_never_authorizes_an_external_fill(monkeypatch):
+    def unavailable():
+        raise RuntimeError("offline")
+
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    monkeypatch.setattr("app.data.postgres.get_control_plane_dsn", unavailable)
+    pnl = _CapturingPnLEngine()
+    store = InMemoryProcessedTradeStore()
+    report = _mk_order(order_id="ours", side="BUY", qty=30, price=10)
+    assert ExternalFillReconciler(pnl, store).reconcile_orders(
+        tenant_id="t", broker_account_id="a", orders=[report],
+    ) == 0
+    assert not store.is_processed("a", "ours")
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "EXPIRED"])
+def test_external_partial_requires_actual_fill_evidence(monkeypatch, status):
+    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    _patch_outbox(monkeypatch, [])
+    rows = []
+    _patch_pg_insert(monkeypatch, rows)
+    store = InMemoryProcessedTradeStore()
+    recon = ExternalFillReconciler(PnLEngine(), store)
+    report = _mk_order(order_id="partial", side="BUY", qty=60, price=10, status=status)
+    for qty, price in [(None, 10), (0, 10), (30, None), (30, float("nan")), (30, 0)]:
+        report.filled_quantity, report.average_price = qty, price
+        assert recon.reconcile_orders(tenant_id="t", broker_account_id="a", orders=[report]) == 0
+    report.filled_quantity, report.average_price = 30, 10
+    assert recon.reconcile_orders(tenant_id="t", broker_account_id="a", orders=[report, report]) == 1
+    assert [row["qty"] for row in rows] == [30]
+
+
 def test_user_scenario_naturalgas_manual_exit(monkeypatch):
     """Reproduces the 2026-05-07 A1 scenario exactly:
     - 3 Phoenix-placed orders (already booked via emit_trade flow)

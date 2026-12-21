@@ -19,7 +19,12 @@ from app.hub.account_runner import AccountRunner
 from app.hub.exit_engines import (
     EODExitEngine, PositionTrailingLockEngine, ProfitSweepEngine, build_position_exit_plan,
 )
-from app.orders.interceptors import PositionOwnershipInterceptor
+from app.orders.interceptors import (
+    CapitalGuardInterceptor,
+    PositionOwnershipInterceptor,
+    ProfitGuardInterceptor,
+    RiskGuardInterceptor,
+)
 from app.orders.order_outbox import InMemoryOrderSubmissionOutbox
 from app.orders.position_ownership import PositionOwnershipStore, derive_contract_key_from_position
 from app.orders.router import OrderRouter
@@ -27,6 +32,8 @@ from app.pnl.pnl_engine import PnLEngine
 from app.pnl.position_trailing_lock import PositionTrailingLockManager
 from app.pnl.profit_lock import ProfitLockManager
 from app.risk.account_loss_guard import AccountLossGuard
+from app.risk.capital_engine import CapitalEngine
+from app.risk.profit_engine import ProfitEngine
 from app.risk.risk_engine import RiskEngine
 from app.strategies import ema20_strategy as ema20
 from app.tenants.models import BrokerAccountModel
@@ -249,19 +256,60 @@ def test_drawdown_boundaries(loss_case, floating, peak, loss):
 
 
 @pytest.mark.parametrize("floating", [False, True])
-@pytest.mark.parametrize("loss", [4999.99, 5000])
-def test_daily_loss_boundaries(loss_case, floating, loss):
+@pytest.mark.parametrize("limit", [5000, 10000])
+@pytest.mark.parametrize("offset", [-0.01, 0])
+def test_daily_loss_boundaries(loss_case, floating, limit, offset):
     c = loss_case
+    loss = limit + offset
+    c.risk.max_daily_loss = c.settings.risk_max_daily_loss = limit
     c.risk.max_intraday_drawdown = 0
     if floating:
-        c.risk.open_positions[LABEL].update(side="BUY", lot_size=1, entry_price=6000)
-        c.bus.record_tick(LABEL, 6000 - loss, c.now)
+        c.risk.open_positions[LABEL].update(side="BUY", lot_size=1, entry_price=12000)
+        c.bus.record_tick(LABEL, 12000 - loss, c.now)
     else:
         c.risk.open_positions.clear()
         c.risk.daily_realized_pnl = -loss
     result = c.risk.evaluate_account_loss(now=c.now, force=True)
     assert result["daily_total_pnl"] == pytest.approx(-loss)
-    assert result["kill_switch_activated"] is (loss >= 5000)
+    assert result["kill_switch_activated"] is (loss >= limit)
+    assert _guard_decision(c, OrderPurpose.ENTRY) == (
+        (False, "kill_switch_active") if loss >= limit else (True, "risk_ok")
+    )
+
+
+@pytest.mark.parametrize("entry, mark, limit", [(100.03, 350.03, 2500), (100.08, 1100.08, 10000)])
+def test_float_noise_cannot_hide_exact_loss_or_drawdown(loss_case, entry, mark, limit):
+    c = loss_case
+    c.risk.max_daily_loss = c.settings.risk_max_daily_loss = 10000
+    c.risk.max_intraday_drawdown = 2500 if limit == 2500 else 0
+    c.risk.open_positions[LABEL].update(lot_size=10, entry_price=entry)
+    c.bus.record_tick(LABEL, mark, c.now)
+    result = c.risk.evaluate_account_loss(now=c.now, force=True)
+    assert result["daily_total_pnl"] == pytest.approx(-limit)
+    assert result["kill_switch_activated"]
+    c.risk.square_off_all.assert_called_once()
+    if limit == 10000:
+        pnl = Mock()
+        pnl.get_current_realized_pnl.return_value = 0
+        pnl.get_current_total_pnl.return_value = (entry - mark) * 10
+        engine = RiskEngine(pnl_engine=pnl, account_loss_guard_store=AccountLossGuard())
+        allowed, reason = engine.check_order_allowed("test", "test", "ema20", OrderRequest(
+            symbol=SYMBOL, quantity=30, side=OrderSide.SELL, purpose=OrderPurpose.ENTRY,
+            order_type=OrderType.MARKET, product_type=ProductType.INTRADAY, time_in_force=TimeInForce.DAY,
+        ))
+        assert not allowed and reason.startswith("max_daily_loss_reached")
+
+
+def test_exact_decimal_giveback_floor_is_not_a_breach(loss_case):
+    account = ProfitLockManager()
+    position = PositionTrailingLockManager()
+    params = {"tenant_id": "test", "broker_account_id": "test", "giveback_pct": 0.1,
+              "exit_cooldown_seconds": 60}
+    for realized, floating, breach in [(12000.70, 600.20, False), (10800.63, 540.18, False),
+                                       (10800.62, 540.17, True)]:
+        guard = account.evaluate(**params, total_pnl=realized, target=10000, signal_valid=True, require_signal=True)
+        pos = position.evaluate(**params, symbol=SYMBOL, current_unrealized_pnl=floating, floor_inr=500)
+        assert guard.exit_required is pos.exit_required is breach
 
 
 @pytest.mark.parametrize("age", [121, -60])
@@ -284,7 +332,8 @@ def test_trailing_rejects_contradictory_tick_identity(quotes, monkeypatch, symbo
     )
 
 
-def test_profit_lock_and_position_trailing_boundaries(loss_case):
+@pytest.mark.parametrize("target", [1000, 10000])
+def test_profit_lock_and_position_trailing_boundaries(loss_case, target):
     # Evaluate the two production rules independently. Do not send exit orders.
     c = loss_case
     profit = ProfitLockManager()
@@ -293,33 +342,129 @@ def test_profit_lock_and_position_trailing_boundaries(loss_case):
         tenant_id="test", broker_account_id="test",
         giveback_pct=0.10, exit_cooldown_seconds=0,
     )
-    for value, armed, exit_required in [
-        (999.99, False, False), (1000, True, False), (1200, True, False),
-        (1080, True, False), (1079.99, True, True),
+    floor = 500 if target == 10000 else 1000
+    for factor, offset, armed, exit_required in [
+        (1, -0.01, False, False), (1, 0, True, False), (1.20, 0, True, False),
+        (1.08, 0, True, False), (1.08, -0.01, True, True),
     ]:
+        value = round(floor * factor + offset, 2)
         c.risk.open_positions[LABEL].update(side="BUY", lot_size=1, entry_price=100)
         c.bus.record_tick(LABEL, 100 + value, c.now)
         risk = c.risk.evaluate_account_loss(now=c.now, force=True)
         assert not risk["kill_switch_activated"]
         lock = profit.evaluate(
-            **params, total_pnl=value, target=1000, require_signal=True, signal_valid=True,
+            **params, total_pnl=round(target * factor + offset, 2), target=target,
+            require_signal=True, signal_valid=True,
         )
         position = trailing.evaluate(
-            **params, symbol=SYMBOL, current_unrealized_pnl=risk["unrealized_pnl"], floor_inr=1000,
+            **params, symbol=SYMBOL, current_unrealized_pnl=risk["unrealized_pnl"], floor_inr=floor,
         )
         assert lock.lock_active is position.armed is armed
         assert lock.exit_required is position.exit_required is exit_required
-    assert lock.peak_total_pnl == position.peak_unrealized_pnl == 1200
-    assert lock.lock_floor == position.lock_floor == 1080
+    assert (lock.peak_total_pnl, lock.lock_floor) == (target * 1.2, target * 1.08)
+    assert (position.peak_unrealized_pnl, position.lock_floor) == (floor * 1.2, floor * 1.08)
     assert lock.exit_reason == "giveback_breach"
     assert position.exit_reason == "position_giveback_breach"
 
 
+@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), -float("inf"), OSError("offline")])
+def test_missing_or_unreadable_evidence_does_not_spend_an_exit(loss_case, monkeypatch, bad):
+    c = loss_case
+    settings = SimpleNamespace(
+        enable_profit_checks=True, profit_enable_daily_target=True, profit_daily_target=10000,
+        profit_lock_enabled=True, profit_block_new_orders_on_target=True,
+    )
+    monkeypatch.setattr("app.risk.profit_engine.get_settings", lambda: settings)
+    monkeypatch.setattr("app.risk.profit_engine.get_runtime_settings", lambda **kw: settings)
+    scope = {"tenant_id": "test", "broker_account_id": "test"}
+    params = {**scope, "giveback_pct": 0.10, "exit_cooldown_seconds": 60}
+    account = ProfitLockManager()
+    trailing = PositionTrailingLockManager()
+
+    def lock(value):
+        return account.evaluate(**params, target=10000, total_pnl=value, signal_valid=True, require_signal=True)
+
+    def position(value):
+        return trailing.evaluate(**params, symbol=SYMBOL, current_unrealized_pnl=value, floor_inr=500)
+
+    assert lock(12000).lock_floor == 10800
+    assert position(600).lock_floor == 540
+    pnl = Mock()
+    if isinstance(bad, Exception):
+        pnl.get_current_realized_pnl.side_effect = bad
+    else:
+        pnl.get_current_realized_pnl.return_value = pnl.get_current_total_pnl.return_value = bad
+        with pytest.raises(ValueError):
+            lock(bad)
+        with pytest.raises(ValueError):
+            position(bad)
+    guard = ProfitEngine(pnl, profit_lock_manager=account)
+    result = guard.check_order_allowed(**scope, strategy_id="ema20")
+    assert not result.allowed and result.reason == "profit_pnl_unavailable"
+    c.guard.update_snapshot(**scope, realized_pnl=0, daily_realized_pnl=0, max_daily_loss=10000,
+                            kill_switch_activated=False, source="prior_flat")
+    risk = RiskEngine(pnl_engine=pnl, account_loss_guard_store=c.guard)
+    for purpose, expected in [(OrderPurpose.ENTRY, (False, "missing_pnl_fail_closed")),
+                              (OrderPurpose.ADJUST, (False, "missing_pnl_fail_closed")),
+                              (OrderPurpose.EXIT, (True, "missing_pnl_fail_closed_exit_allowed"))]:
+        order = OrderRequest(symbol=SYMBOL, quantity=30, side=OrderSide.BUY, purpose=purpose,
+                             order_type=OrderType.MARKET, product_type=ProductType.INTRADAY,
+                             time_in_force=TimeInForce.DAY)
+        assert risk.check_order_allowed(**scope, strategy_id="ema20", order=order) == expected
+    assert lock(10799.99).exit_required and position(539.99).exit_required
+
+
 @pytest.mark.asyncio
+async def test_failed_profit_lock_blocks_entry_without_skipping_other_accounts(loss_case, monkeypatch):
+    c = loss_case
+    settings = SimpleNamespace(
+        enable_profit_checks=True, profit_enable_daily_target=True, profit_daily_target=10000,
+        profit_lock_enabled=True, profit_block_new_orders_on_target=True, profit_simple_enabled=True,
+        profit_sweep_enabled=True, profit_sweep_strategy="SIMPLE", default_time_zone="Asia/Kolkata",
+    )
+    monkeypatch.setattr("app.risk.profit_engine.get_settings", lambda: settings)
+    monkeypatch.setattr("app.risk.profit_engine.get_runtime_settings", lambda **kw: settings)
+    backend = Mock()
+
+    def load(tenant, account):
+        if account == "blocked":
+            raise OSError("store unavailable")
+        return None
+
+    backend.load_state.side_effect = load
+    manager = ProfitLockManager(backend=backend)
+    pnl = Mock()
+    pnl.get_current_realized_pnl.return_value = 12000
+    result = ProfitEngine(pnl, profit_lock_manager=manager).check_order_allowed(
+        tenant_id="test", broker_account_id="blocked", strategy_id="ema20",
+    )
+    assert not result.allowed and result.reason == "profit_lock_unavailable"
+    backend.save_state.assert_not_called()
+    runners = [SimpleNamespace(tenant_id="test", broker_account_id=name, is_running=True, runtime_mode=c.mode)
+               for name in ("blocked", "healthy")]
+    sweep = ProfitSweepEngine(settings=settings, pnl_engine=pnl, state_store=StateStore(),
+                              order_router=Mock(), sweep_engine=None, sweep_state_manager=Mock(),
+                              profit_lock_manager=manager)
+    attempt = AsyncMock(return_value=(False, "test hold"))
+    monkeypatch.setattr(sweep, "_try_execute_sweep", attempt)
+    await sweep.maybe_sweep_simple(runners)
+    attempt.assert_not_awaited()
+    pnl.get_current_realized_pnl.return_value = 10799.99
+    await sweep.maybe_sweep_simple(runners)
+    attempt.assert_awaited_once()
+    assert attempt.await_args.kwargs["broker_account_id"] == "healthy"
+    assert all(call.args[0].broker_account_id == "healthy" for call in backend.save_state.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployed", [False, True], ids=["synthetic", "december-limits"])
 @pytest.mark.parametrize("first", ["trailing", "loss", "profit", "eod", "ema20"])
-async def test_competing_protections_submit_one_cover_per_holding(loss_case, monkeypatch, first):
+async def test_competing_protections_submit_one_cover_per_holding(loss_case, monkeypatch, first, deployed):
     """Vary scheduler order. The first accepted exit stays pending during all other checks."""
     c = loss_case
+    peak, reversal = (12000.0, 10799.99) if deployed else (1200.0, 1050.0)
+    if deployed:
+        c.risk.max_daily_loss = c.settings.risk_max_daily_loss = 10000
     for module in ("hub.exit_engines", "orders.position_ownership", "orders.router"):
         monkeypatch.setattr("app." + module + ".dashboard_bus", c.bus, raising=False)
     c.bus.set_instrument_meta({LABEL: {
@@ -330,8 +475,10 @@ async def test_competing_protections_submit_one_cover_per_holding(loss_case, mon
         default_time_zone="Asia/Kolkata", position_ownership_enabled=True,
         position_ownership_allow_system_exit=True, order_router_enforce_idempotency=True,
         profit_sweep_enabled=True, profit_sweep_strategy="SIMPLE", profit_simple_enabled=True,
-        profit_daily_target=1000, profit_lock_enabled=True, profit_lock_giveback_pct=0.10,
-        profit_lock_require_signal=False, profit_lock_exit_cooldown_seconds=0,
+        enable_risk_checks=True, enable_capital_checks=True, enable_profit_checks=True,
+        profit_enable_daily_target=True, profit_block_new_orders_on_target=True,
+        profit_daily_target=10000 if deployed else 1000, profit_lock_enabled=True, profit_lock_giveback_pct=0.10,
+        profit_lock_require_signal=deployed, profit_lock_exit_cooldown_seconds=30,
         position_trailing_lock_enabled=True, position_trailing_lock_tick_enabled=True,
         position_trailing_lock_floor_inr=500, position_trailing_lock_giveback_pct=0.10,
         position_trailing_lock_exit_cooldown_seconds=0,
@@ -339,6 +486,8 @@ async def test_competing_protections_submit_one_cover_per_holding(loss_case, mon
     )
     monkeypatch.setattr("app.orders.router.get_settings", lambda: settings)
     monkeypatch.setattr("app.orders.router.get_runtime_settings", lambda **kw: settings)
+    monkeypatch.setattr("app.risk.profit_engine.get_settings", lambda: settings)
+    monkeypatch.setattr("app.risk.profit_engine.get_runtime_settings", lambda **kw: settings)
     monkeypatch.setattr(OrderRouter, "_record_order_to_bq", Mock())
     monkeypatch.setenv("ORDER_TRADE_CSV_ENABLED", "false")
     runner, store = _runner(c.mode)
@@ -361,10 +510,16 @@ async def test_competing_protections_submit_one_cover_per_holding(loss_case, mon
         tenant_id="test", broker_account_id="test", contract_key=key,
         strategy_id=ema20.EMA20_STRATEGY_ID, signed_qty=-30,
     )
+    realized = Mock(return_value=peak)
+    pnl = SimpleNamespace(get_current_realized_pnl=realized, get_current_total_pnl=realized)
+    manager = ProfitLockManager()
+    profit_guard = ProfitEngine(pnl, state_store=store, profit_lock_manager=manager)
     router = OrderRouter(
         hub=SimpleNamespace(get_runner=lambda _: runner), state_store=store,
-        capital_engine=None, risk_engine=None, profit_engine=None,
-        interceptors=(PositionOwnershipInterceptor(store=owner),),
+        capital_engine=CapitalEngine(), risk_engine=RiskEngine(pnl_engine=pnl, account_loss_guard_store=c.guard),
+        profit_engine=profit_guard,
+        interceptors=(PositionOwnershipInterceptor(store=owner), CapitalGuardInterceptor(),
+                      RiskGuardInterceptor(), ProfitGuardInterceptor()),
         position_ownership_store=owner, submission_outbox=InMemoryOrderSubmissionOutbox(),
     )
     router.submit_order = AsyncMock(wraps=router.submit_order)
@@ -372,13 +527,12 @@ async def test_competing_protections_submit_one_cover_per_holding(loss_case, mon
     trailing = PositionTrailingLockEngine(**shared, manager=PositionTrailingLockManager())
     sweep_state = Mock()
     sweep_state.try_execute_sweep.return_value = (True, None)
-    realized = Mock(return_value=1200.0)
     sweep = ProfitSweepEngine(
-        **shared, pnl_engine=SimpleNamespace(get_current_realized_pnl=realized),
-        sweep_engine=None, sweep_state_manager=sweep_state, profit_lock_manager=ProfitLockManager(),
+        **shared, pnl_engine=pnl, sweep_engine=None, sweep_state_manager=sweep_state, profit_lock_manager=manager,
     )
+    local_time = {"hour": 15, "minute": 19, "second": 59, "microsecond": 0}
     clock = SimpleNamespace(
-        now_local=lambda tz: c.now.astimezone(tz).replace(hour=15, minute=21),
+        now_local=lambda tz: c.now.astimezone(tz).replace(**local_time),
         now_utc=lambda: c.now,
     )
     eod = EODExitEngine(**shared, clock=clock)
@@ -408,19 +562,27 @@ async def test_competing_protections_submit_one_cover_per_holding(loss_case, mon
     monkeypatch.setattr(strategy, "_now_ist", lambda: clock.now_local(ema20.IST))
     await asyncio.to_thread(strategy.on_tick, LABEL, 897.80)
     assert strategy.position is not None
-    c.risk.max_intraday_drawdown = 2000
-    c.risk.daily_realized_pnl = 1200
+    c.risk.max_intraday_drawdown = 2500 if deployed else 2000
+    c.risk.daily_realized_pnl = peak
     c.bus.record_tick(LABEL, 897.80, c.now)
     assert not c.risk.evaluate_account_loss(now=c.now, force=True)["kill_switch_activated"]
     await sweep.maybe_sweep_simple([runner])
     await trailing.evaluate_tick([runner], tick_label=LABEL, tick_symbol=SYMBOL, price=897.80)
+    await eod.maybe_force_exit_all([runner])
     runner.place_order.assert_not_awaited()
-    realized.return_value = c.risk.daily_realized_pnl = 1050.0
+    local_time.update(minute=20, second=0)
+    realized.return_value = c.risk.daily_realized_pnl = reversal
     c.bus.record_tick(LABEL, 975.70, c.now)
+    # New exposure is blocked, but an entry decision cannot postpone a protective sweep.
+    decision = profit_guard.check_order_allowed(
+        tenant_id="test", broker_account_id="test", strategy_id=ema20.EMA20_STRATEGY_ID,
+    )
+    assert not decision.allowed and "profit" in decision.reason
 
     async def loss():
         result = c.risk.evaluate_account_loss(now=c.now, force=True)
-        assert result["kill_switch_activated"] and result["total_drawdown"] == pytest.approx(2487)
+        assert result["kill_switch_activated"] and result["total_drawdown"] == pytest.approx(2337 + peak - reversal)
+        assert _guard_decision(c, OrderPurpose.ENTRY) == (False, "kill_switch_active")
         # The synchronous broker bridge is intercepted. Route its exit intent
         # through the same ownership gate as the other protective orders.
         intent = c.risk.square_off_all.call_args.kwargs
