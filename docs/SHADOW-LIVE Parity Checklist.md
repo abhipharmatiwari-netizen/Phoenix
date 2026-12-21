@@ -150,3 +150,4 @@ Review any replacement of the router or risk manager, new service, storage redes
 ## SHADOW trading session observations
 
 - [2026-12-21](observations/SHADOW-2026-12-21.md) · 8/8 windows · previous image `a7281fc` · 20 virtual fills, ₹1,116.75 realized, flat at close. Seven automatic findings and one report correction are tracked in #407–#414. This session predates Phase 5.
+  - After close, image `8a33ea6` passed the SHADOW deployment checks and retained all 31 historical orders. [#415](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/415) tracks an incomplete daily-levels load. A manual cache refresh restored all five reference levels. Nine scheduled sessions remain.
