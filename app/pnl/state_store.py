@@ -328,7 +328,7 @@ class PostgresPnLStateStore:
         self._fill_connection = None
         self._ensure_schema()
 
-    def for_fill(self, conn, *, dsn: str) -> "PostgresPnLStateStore":
+    def for_fill(self, conn, *, dsn: str) -> PostgresPnLStateStore:
         """Bind only this fill's snapshot operations to its marker transaction."""
         if self._dsn != dsn:
             raise RuntimeError("Fill marker and P&L databases differ")

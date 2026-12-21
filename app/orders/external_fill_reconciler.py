@@ -45,7 +45,10 @@ from app.core.execution_mode import process_trade_mode
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.trade_records import build_trade_record_from_fill, trade_record_to_bq_row
 from app.data.trade_store_postgres import insert_trade_postgres
-from app.orders.trade_processed_store import PostgresProcessedTradeStore, ProcessedTradeStore
+from app.orders.trade_processed_store import (
+    PostgresProcessedTradeStore,
+    ProcessedTradeStore,
+)
 from app.pnl.pnl_engine import PnLEngine
 from app.pnl.types import TradeEvent
 
@@ -250,7 +253,7 @@ class ExternalFillReconciler:
                         pnl=self.pnl_engine, event=event, broker_order_id=probe.broker_order_id,
                         hub_order_id=probe.broker_order_id, execution_mode="EXTERNAL",
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - any failed fill must stop this replay
                     # Keep the tape ordered. Do not apply a close ahead of a failed opening.
                     logger.error("External fill transaction deferred (%s)", type(exc).__name__)
                     break

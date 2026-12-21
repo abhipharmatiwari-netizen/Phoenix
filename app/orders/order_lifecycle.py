@@ -1765,7 +1765,7 @@ class OrderLifecycleService:
         recovery_action: Optional[str] = None,
         updated_at: Optional[datetime] = None,
         connection=None,
-        fill_dsn: Optional[str] = None,
+        fill_dsn: str | None = None,
     ) -> None:
         if self._submission_outbox is None:
             return

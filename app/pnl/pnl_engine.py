@@ -155,7 +155,7 @@ class PnLEngine:
         broker_account_id: BrokerAccountId,
         strategy_id: StrategyId,
         *,
-        store: Optional[PnLStateStore] = None,
+        store: PnLStateStore | None = None,
     ) -> PnLSnapshot:
         snap = (store if store is not None else self._state_store).get_snapshot(
             tenant_id=tenant_id,

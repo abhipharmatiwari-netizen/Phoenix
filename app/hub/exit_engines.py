@@ -829,7 +829,7 @@ class ProfitSweepEngine:
                 )
                 if total_pnl is None or not math.isfinite(total_pnl):
                     continue
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate all snapshot failures to this account
                 logger.error("SIMPLE profit snapshot unavailable (%s)", type(exc).__name__)
                 continue
 
@@ -862,7 +862,7 @@ class ProfitSweepEngine:
                             getattr(self.settings, "profit_lock_exit_cooldown_seconds", 30.0)
                         ),
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate all lock failures to this account
                     # Skip only the affected account. No sweep may use an unverified peak.
                     logger.error("SIMPLE profit lock unavailable (%s)", type(exc).__name__)
                     continue

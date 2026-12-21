@@ -36,7 +36,10 @@ else:
     from app.hub.hub import Hub
     from app.hub.mode_checkpoint import PostgresModeCheckpoints
     from app.hub.mode_transition import account_blocker
-    from app.hub.runtime import _build_position_trailing_backend, _build_profit_lock_manager
+    from app.hub.runtime import (
+        _build_position_trailing_backend,
+        _build_profit_lock_manager,
+    )
     from app.orders.order_lifecycle import OrderLifecycleService
     from app.orders.order_outbox import PostgresOrderSubmissionOutbox
     from app.orders.position_ownership import (
@@ -290,13 +293,11 @@ def test_protection_storage_failure_and_recovery(cluster, tmp_path, monkeypatch,
 
     assert evaluate(manager(), 12000).lock_floor == 10800
     restored = manager()
-    with monkeypatch.context() as patch:
-        with pytest.raises(interrupt(patch, restored, "read")):
-            evaluate(restored, 0)
+    with monkeypatch.context() as patch, pytest.raises(interrupt(patch, restored, "read")):
+        evaluate(restored, 0)
     assert not evaluate(restored, 10800).exit_required
-    with monkeypatch.context() as patch:
-        with pytest.raises(interrupt(patch, restored, "write")):
-            evaluate(restored, 10799.99)
+    with monkeypatch.context() as patch, pytest.raises(interrupt(patch, restored, "write")):
+        evaluate(restored, 10799.99)
     # No false cooldown from a failed decision. Persistence makes the next
     # successful exit visible after a manager restart.
     assert evaluate(restored, 10799.99).exit_required
@@ -304,9 +305,8 @@ def test_protection_storage_failure_and_recovery(cluster, tmp_path, monkeypatch,
     retry = evaluate(after, 10799.99)
     assert retry.lock_floor == 10800 and not retry.exit_required and retry.exit_reason == "exit_cooldown"
     if kind == "position":
-        with monkeypatch.context() as patch:
-            with pytest.raises(interrupt(patch, after, "delete")):
-                after.reset_position(**scope, symbol="BANKNIFTY_CE")
+        with monkeypatch.context() as patch, pytest.raises(interrupt(patch, after, "delete")):
+            after.reset_position(**scope, symbol="BANKNIFTY_CE")
         assert manager().has_unresolved_peak("t", account)
         after.reset_position(**scope, symbol="BANKNIFTY_CE")
         assert not manager().has_unresolved_peak("t", account)
@@ -588,7 +588,9 @@ async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypa
     from app.data.state_store import StateStore
     from app.hub.exit_engines import EODExitEngine
     from app.orders.interceptors import PositionOwnershipInterceptor
-    from app.orders.position_authority_recovery import auto_recover_broker_flat_zero_qty_records
+    from app.orders.position_authority_recovery import (
+        auto_recover_broker_flat_zero_qty_records,
+    )
     from app.orders.router import OrderRouter
 
     cluster = phase4_database
@@ -815,8 +817,11 @@ def test_phase4_manual_close_and_equivalent_virtual_cover(phase4_database, monke
         c.lifecycle.save_position_records(conn)
 
     now = datetime.now(UTC)
-    partial = dict(order_id="manual1", symbol=entry.symbol, side="BUY", quantity=30, filled_quantity=10,
-                   average_price=90, status="CANCELLED", product_type="INTRADAY", updated_at=now)
+    partial = {
+        "order_id": "manual1", "symbol": entry.symbol, "side": "BUY", "quantity": 30,
+        "filled_quantity": 10, "average_price": 90, "status": "CANCELLED",
+        "product_type": "INTRADAY", "updated_at": now,
+    }
     final = dict(partial, order_id="manual2", quantity=20, filled_quantity=20, average_price=95,
                  status="COMPLETE", updated_at=now + timedelta(seconds=1))
     tape = [final, partial, partial]

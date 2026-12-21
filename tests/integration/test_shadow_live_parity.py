@@ -429,7 +429,6 @@ async def test_failed_profit_lock_blocks_entry_without_skipping_other_accounts(l
     def load(tenant, account):
         if account == "blocked":
             raise OSError("store unavailable")
-        return None
 
     backend.load_state.side_effect = load
     manager = ProfitLockManager(backend=backend)

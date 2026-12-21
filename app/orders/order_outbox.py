@@ -976,7 +976,7 @@ class PostgresOrderSubmissionOutbox:
         updated_at: datetime,
         recovery_action: Optional[str] = None,
         connection=None,
-        fill_dsn: Optional[str] = None,
+        fill_dsn: str | None = None,
     ) -> Optional[OrderOutboxRecord]:
         # Historical virtual books can reuse a broker ID. One terminal
         # report must never rewrite a different submission's history.
@@ -1029,10 +1029,10 @@ class PostgresOrderSubmissionOutbox:
         }
         if connection is not None and fill_dsn != self._dsn:
             raise RuntimeError("Fill marker and outbox databases differ")
-        with (self._conn() if connection is None else nullcontext(connection)) as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, payload)
-                row = cur.fetchone()
+        transaction = self._conn() if connection is None else nullcontext(connection)
+        with transaction as conn, conn.cursor() as cur:
+            cur.execute(sql, payload)
+            row = cur.fetchone()
         if row is None:
             return None
         return self._row_to_record(row)

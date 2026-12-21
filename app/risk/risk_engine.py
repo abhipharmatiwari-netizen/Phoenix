@@ -281,7 +281,7 @@ class RiskEngine:
                 evidence.extend((total, guard_total_value, guard_unrealized_value))
             if any(v is not None and not math.isfinite(v) for v in evidence):
                 raise ValueError("Non-finite account risk evidence")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - route all provider failures through the missing-P&L policy
             logger.error("Risk snapshot unavailable (%s)", type(exc).__name__)
             return self._missing_pnl_decision(
                 settings=settings, tenant_id=tenant_id, broker_account_id=broker_account_id,

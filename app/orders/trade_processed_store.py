@@ -168,10 +168,10 @@ class PostgresProcessedTradeStore:
             "side": str(side or ""),
             "processed_at": processed_at.astimezone(timezone.utc),
         }
-        with (self._conn() if connection is None else nullcontext(connection)) as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, payload)
-                return cur.fetchone() is not None
+        transaction = self._conn() if connection is None else nullcontext(connection)
+        with transaction as conn, conn.cursor() as cur:
+            cur.execute(sql, payload)
+            return cur.fetchone() is not None
 
     def claim_and_book(self, *, pnl, event: TradeEvent, broker_order_id: str,
                        hub_order_id: str, execution_mode: str, ledger_hub_order_id: str | None = None,

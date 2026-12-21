@@ -84,7 +84,7 @@ class ProfitEngine:
             )
             if realized_pnl is None or not math.isfinite(realized_pnl):
                 return ProfitDecision(False, "profit_pnl_unavailable")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail closed for every snapshot backend
             logger.error("Profit snapshot unavailable (%s)", type(exc).__name__)
             return ProfitDecision(False, "profit_pnl_unavailable")
 
@@ -117,7 +117,7 @@ class ProfitEngine:
                     ),
                     record_exit_attempt=False,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any lock failure must block this decision
                 logger.error("Profit lock unavailable (%s)", type(exc).__name__)
                 return ProfitDecision(False, "profit_lock_unavailable")
             if getattr(lock_decision, "exit_reason", None) == "unverified_profit_lock_peak":

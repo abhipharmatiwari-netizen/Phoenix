@@ -1,8 +1,8 @@
 """Paired EMA20 bar replay, using only test account data and local order effects."""
 
 import asyncio
-from datetime import datetime, timezone
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -34,7 +34,7 @@ from tests.integration.parity_trace import Trace, assert_parity, paise
 LABEL = "BANKNIFTY_ATM_CE_63500"
 SYMBOL = "BANKNIFTY29DEC2663500CE"
 META = {LABEL: dict(label=LABEL, symbol=SYMBOL, token="123", exchange="NFO", lot_size=30)}
-BAR = datetime(2026, 12, 18, 4, 0, tzinfo=timezone.utc)
+BAR = datetime(2026, 12, 18, 4, 0, tzinfo=UTC)
 
 
 def replay(mode, patch, directory, *, exit_fill=90.0, slippage_ticks=0, available=200000,
@@ -155,7 +155,7 @@ def replay(mode, patch, directory, *, exit_fill=90.0, slippage_ticks=0, availabl
 
     try:
         dashboard_bus.set_instrument_meta(META)
-        dashboard_bus.record_tick(LABEL, 100, datetime.now(timezone.utc))
+        dashboard_bus.record_tick(LABEL, 100, datetime.now(UTC))
         signal()
         if available < 80000:
             rejection = state.get_last_order_response("test")
@@ -194,16 +194,16 @@ def replay(mode, patch, directory, *, exit_fill=90.0, slippage_ticks=0, availabl
         assert state.get_positions("test")[0].quantity == -30
         signal()
         assert len(calls) == 1
-        state.update_positions_status("test", status="OK", last_ok_ts=datetime.now(timezone.utc).isoformat(),
+        state.update_positions_status("test", status="OK", last_ok_ts=datetime.now(UTC).isoformat(),
                                       last_count=1, error_reason=None, blocked_ts=None, retry_after_seconds=None)
         mark = 90
         if boundary:
             mark = entry.sl_price if boundary == "SL" else entry.tp_price
             just_inside = mark - 0.01 if boundary == "SL" else mark + 0.01
-            dashboard_bus.record_tick(LABEL, just_inside, datetime.now(timezone.utc))
+            dashboard_bus.record_tick(LABEL, just_inside, datetime.now(UTC))
             strategy.on_tick(LABEL, just_inside)
             assert len(calls) == 1 and strategy.position is not None
-        dashboard_bus.record_tick(LABEL, mark, datetime.now(timezone.utc))
+        dashboard_bus.record_tick(LABEL, mark, datetime.now(UTC))
         strategy.on_tick(LABEL, mark)
         assert len(calls) == 2
         expected_reason = boundary or "TP"
