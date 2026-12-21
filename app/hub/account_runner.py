@@ -1107,7 +1107,7 @@ class AccountRunner:
             "SHADOW_HEARTBEAT tenant_id=%s broker_account_id=%s execution_mode=SHADOW "
             "broker_call_blocked=true positions=%d gross_exposure=%.2f unrealized_pnl=%s "
             "net_realized_pnl=%.2f orders_submitted=%s orders_filled=%s orders_rejected=%s "
-            "unavailable_marks=%d",
+            "unavailable_marks=%d utilized_margin=%.2f reserved_margin=%.2f available_balance=%.2f",
             self.tenant_id,
             self.broker_account_id,
             len([p for p in positions if int(getattr(p, 'quantity', 0) or 0) != 0]),
@@ -1118,6 +1118,9 @@ class AccountRunner:
             metrics.get("orders_filled", 0),
             metrics.get("orders_rejected", 0),
             unavailable_marks,
+            float(metrics.get("utilized_margin", 0.0) or 0.0),
+            float(metrics.get("reserved_margin", 0.0) or 0.0),
+            float(metrics.get("available_balance", 0.0) or 0.0),
         )
 
     def _log_shadow_summary(self, *, reason: str) -> None:

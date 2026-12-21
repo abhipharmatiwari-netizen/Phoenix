@@ -180,7 +180,9 @@ async def verify(boot):
         row, = store.get_order_snapshot("smoke")
         position, = store.get_positions("smoke")
         assert store.get_orders("smoke") == ([row] if boot == 1 else [])
-        assert store.get_balance("smoke").available == 100000 - row.fees
+        balance = store.get_balance("smoke")
+        assert balance.utilized == (6003 if boot == 1 else 6300)
+        assert balance.available == 100000 - row.fees - balance.utilized
     finally:
         runner._release_positions_key()
     assert row.virtual and row.execution_mode == "SHADOW"

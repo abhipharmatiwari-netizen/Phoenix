@@ -14,7 +14,7 @@ import math
 import os
 import random
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from uuid import uuid4
@@ -32,6 +32,8 @@ from app.brokers.base import (
     TimeInForce,
 )
 from app.brokers.positions_types import PositionsFetchResult, PositionsStatus
+from app.brokers.shadow_execution import Pricing, eligible, execution_price, valid_terms
+from app.core.amounts import amount_at_least
 from app.core.clock import IClock, SystemClock
 from app.core.dashboard_bus import dashboard_bus
 from app.core.execution_mode import shadow_state_dir
@@ -51,7 +53,8 @@ def _parse_int_env(name: str, default: int, *, minimum: int = 0) -> int:
 def _parse_float_env(name: str, default: float, *, minimum: float = 0.0) -> float:
     raw = os.getenv(name, str(default))
     try:
-        return max(minimum, float(raw))
+        number = float(raw)
+        return max(minimum, number) if math.isfinite(number) else float(default)
     except (TypeError, ValueError):
         return float(default)
 
@@ -71,11 +74,23 @@ def _clamp_probability(value: object, *, default: float = 0.0) -> float:
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Remainder:
     due: datetime
     token: Optional[str]
     fee_per_unit: float
+    fee_per_order: float
+    lot: int
+    pricing: Pricing
+    limit: float | None
+    stop: float | None
+    triggered: bool
+    reduce_only: bool
+    first_qty: int
+    delay_ms: int
+    reserved: float
+    strategy_id: str | None
+    kind: str | None
 
 
 def _safe_float(value: object) -> Optional[float]:
@@ -100,7 +115,7 @@ def _safe_positive_float(value: object) -> Optional[float]:
 def _safe_int(value: object, *, minimum: int = 0) -> int:
     try:
         parsed = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return minimum
     return max(minimum, parsed)
 
@@ -115,7 +130,7 @@ class ShadowBrokerClient(BrokerClient):
 
     Key invariants:
     - Never performs outbound broker API calls.
-    - Uses market LTP + configurable latency/slippage for virtual fills.
+    - Prices virtual fills from a fresh touch or disclosed LTP fallback.
     - Persists virtual order/position state for restart warm start.
     """
 
@@ -127,6 +142,7 @@ class ShadowBrokerClient(BrokerClient):
         self._remainders: dict[str, _Remainder] = {}
         self._order_sequence = 0
         self._positions: dict[str, Position] = {}
+        self._margin: dict[str, float] = {}
         self._orders_submitted = 0
         self._orders_filled = 0
         self._orders_rejected = 0
@@ -150,6 +166,12 @@ class ShadowBrokerClient(BrokerClient):
             "SHADOW_SLIPPAGE_MIN_TICKS", 1, minimum=0
         )
         self._tick_size = _parse_float_env("SHADOW_TICK_SIZE", 0.05, minimum=0.0001)
+        self._pricing = Pricing(
+            self._tick_size, self._slippage_bps, self._slippage_abs, self._slippage_min_ticks,
+            _parse_float_env("SHADOW_FALLBACK_SPREAD_TICKS", 0),
+            _parse_float_env("SHADOW_IMPACT_TICKS_PER_LOT", 1),
+            _parse_int_env("SHADOW_FALLBACK_DEPTH_UNITS", 0),
+        )
         self._partial_fill_prob = _clamp_probability(
             os.getenv("SHADOW_PARTIAL_FILL_PROB", "0.0"),
             default=0.0,
@@ -187,9 +209,12 @@ class ShadowBrokerClient(BrokerClient):
     async def get_balance(self) -> Balance:
         with self._lock:
             self._advance_orders()
-            net_realized = self._gross_realized_pnl - self._fees_total
-            total = float(self._virtual_balance_base + net_realized)
-        return Balance(available=total, utilized=0.0, total=total)
+            return self._balance()
+
+    def _balance(self) -> Balance:
+        total = self._virtual_balance_base + self._gross_realized_pnl - self._fees_total
+        utilized = sum(self._margin.values()) + sum(p.reserved for p in self._remainders.values())
+        return Balance(available=total - utilized, utilized=utilized, total=total)
 
     async def get_positions(self) -> PositionsFetchResult:
         with self._lock:
@@ -220,155 +245,214 @@ class ShadowBrokerClient(BrokerClient):
             await asyncio.sleep(self._latency_ms / 1000.0)
 
         with self._lock:
+            if not self.snapshot_verified:
+                return self._reject("unverified_shadow_snapshot")
             self._advance_orders()
             return self._place_virtual(request)
 
+    def _quote(self, symbol: str, token: str | None, now: datetime):
+        return dashboard_bus.get_fresh_contract_tick(
+            symbol=symbol, token=token, as_of=now, max_age_seconds=self._max_ltp_age_seconds,
+        )
+
+    def _reject(self, reason: str, **details) -> OrderResponse:
+        self._orders_rejected += 1
+        logger.warning("shadow_fill_rejected reason=%s execution_mode=SHADOW broker_call_blocked=true", reason)
+        return OrderResponse(
+            broker_order_id="", status="REJECTED", message="shadow_" + reason,
+            execution_mode="SHADOW", virtual=True,
+            details={"execution_mode": "SHADOW", "broker_call_blocked": True, **details, "reason": reason},
+        )
+
     def _place_virtual(self, request: OrderRequest) -> OrderResponse:
-        qty = _safe_int(request.quantity, minimum=0)
-        if qty <= 0:
-            self._orders_rejected += 1
-            return OrderResponse(
-                broker_order_id="",
-                status="REJECTED",
-                message="shadow_invalid_quantity",
-                filled_quantity=0,
-                average_price=None,
-                execution_mode="SHADOW",
-                virtual=True,
-                details={
-                    "execution_mode": "SHADOW",
-                    "broker_call_blocked": True,
-                    "reason": "invalid_quantity",
-                },
-            )
-
+        qty = request.quantity
+        if type(qty) is not int or qty <= 0:
+            return self._reject("invalid_quantity")
+        try:
+            side = OrderSide(request.side)
+            kind = OrderType(request.order_type)
+            tif = TimeInForce(request.time_in_force)
+            product = ProductType(request.product_type)
+        except ValueError:
+            return self._reject("invalid_order_terms")
+        limit = _safe_positive_float(request.limit_price) if kind in (OrderType.LIMIT, OrderType.SL) else None
+        stop = _safe_positive_float(request.stop_price) if kind in (OrderType.SL, OrderType.SLM) else None
+        if not valid_terms(kind, side, limit, stop):
+            return self._reject("invalid_order_terms")
         now = self._clock.now_utc()
-        raw_ltp, ltp_source = self._resolve_reference_ltp(request.symbol, request.symbol_token, now)
-        if raw_ltp is None or raw_ltp <= 0:
-            self._orders_rejected += 1
-            logger.warning(
-                "shadow_fill_rejected broker_account_id=%s symbol=%s reason=ltp_unavailable execution_mode=SHADOW broker_call_blocked=true",
-                self._account.broker_account_id,
-                request.symbol,
-            )
-            return OrderResponse(
-                broker_order_id="",
-                status="REJECTED",
-                message="shadow_ltp_unavailable",
-                filled_quantity=0,
-                average_price=None,
-                execution_mode="SHADOW",
-                virtual=True,
-                details={
-                    "execution_mode": "SHADOW",
-                    "broker_call_blocked": True,
-                    "reason": "ltp_unavailable",
-                    "ltp_source": ltp_source,
-                },
-            )
-
-        side_txt = str(request.side.value if hasattr(request.side, "value") else request.side).upper()
-        side = OrderSide.BUY if side_txt == "BUY" else OrderSide.SELL
-        fill_price, slippage = self._apply_slippage(ltp=raw_ltp, side=side)
-        broker_order_id = self._next_order_id()
-        filled_qty = qty
-        status = "FILLED"
-        if (
-            qty > 1
-            and self._partial_fill_prob > 0.0
-            and self._partial_fill_draw(broker_order_id) < self._partial_fill_prob
-        ):
-            meta = dashboard_bus.resolve_instrument_meta(
-                symbol=request.symbol, token=request.symbol_token
-            ) or {}
-            lot = _safe_int(meta.get("lot_size"), minimum=1)
-            if qty >= 2 * lot and qty % lot == 0:
-                status = "PARTIALLY_FILLED"
-                filled_qty = (qty // lot // 2) * lot
-
-        now_iso = now.isoformat()
-        fees = float(self._fee_per_order + (self._fee_per_unit * filled_qty))
-        gross_realized_delta = self._apply_fill_to_positions(
-            symbol=request.symbol,
-            product_type=request.product_type,
-            side=side,
-            qty=filled_qty,
-            fill_price=fill_price,
+        quote, label = self._quote(request.symbol, request.symbol_token, now)
+        if not quote:
+            return self._reject("ltp_unavailable", ltp_source=label)
+        lot = _safe_int(quote.get("lot_size"), minimum=1)
+        current = self._positions.get(request.symbol)
+        if current and current.product_type != product:
+            return self._reject("product_mismatch")
+        if any(self._orders[oid].symbol == request.symbol and self._orders[oid].product_type != product.value
+               for oid in self._remainders):
+            return self._reject("product_mismatch")
+        if any(o.status in {"OPEN", "PARTIALLY_FILLED"} and o.order_id not in self._remainders
+               for o in self._orders.values()) and not request.is_exit_order:
+            return self._reject("unverified_pending_margin")
+        oid = self._next_order_id()
+        first_qty = qty
+        if (qty >= 2 * lot and qty % lot == 0 and self._partial_fill_prob > 0
+                and self._partial_fill_draw(oid) < self._partial_fill_prob):
+            first_qty = (qty // lot // 2) * lot
+        pricing = replace(self._pricing, tick=_safe_positive_float(request.tick_size) or self._tick_size)
+        pending = _Remainder(
+            due=now, token=request.symbol_token, fee_per_unit=self._fee_per_unit,
+            fee_per_order=self._fee_per_order, lot=lot, pricing=pricing, limit=limit, stop=stop,
+            triggered=False, reduce_only=request.is_exit_order, first_qty=first_qty,
+            delay_ms=self._partial_delay_ms, reserved=0.0, strategy_id=request.strategy_id,
+            kind=quote.get("kind"),
         )
-
-        order_status = OrderStatus(
-            order_id=broker_order_id,
-            symbol=request.symbol,
-            side=side.value,
-            status=status,
-            order_type=request.order_type.value,
-            product_type=request.product_type.value,
-            quantity=qty,
-            filled_quantity=filled_qty,
-            average_price=fill_price,
-            price=fill_price,
-            exchange=request.exchange or "SHADOW",
-            variety="VIRTUAL",
-            updated_at=now_iso,
-            fees=fees,
-            execution_mode="SHADOW",
-            virtual=True,
+        row = OrderStatus(
+            order_id=oid, symbol=request.symbol, side=side.value, status="OPEN", order_type=kind.value,
+            product_type=product.value, quantity=qty, filled_quantity=0, price=limit,
+            exchange=request.exchange or "SHADOW", variety="VIRTUAL", updated_at=now.isoformat(),
+            execution_mode="SHADOW", virtual=True, fees=0.0,
         )
-        self._orders[broker_order_id] = order_status
-        self._gross_realized_pnl += gross_realized_delta
-        self._fees_total += fees
-        self._orders_filled += 1
-        if status == "FILLED":
-            self._fills_full += 1
-        else:
-            self._fills_partial += 1
-            if request.order_type == OrderType.MARKET and request.time_in_force == TimeInForce.DAY:
-                self._remainders[broker_order_id] = _Remainder(
-                    now + timedelta(milliseconds=self._partial_delay_ms),
-                    request.symbol_token,
-                    self._fee_per_unit,
-                )
+        details = self._attempt(row, pending, quote, now, ioc=tif == TimeInForce.IOC)
+        if "reason" in details:
+            return self._reject(**details)
+        self._orders[oid] = row
+        if row.status in {"OPEN", "PARTIALLY_FILLED"}:
+            self._remainders[oid] = pending
         self._persist_state()
-
-        details = {
-            "execution_mode": "SHADOW",
-            "broker_call_blocked": True,
-            "raw_ltp": raw_ltp,
-            "ltp_source": ltp_source,
-            "latency_ms": self._latency_ms,
-            "slippage_bps": self._slippage_bps,
-            "slippage_abs": self._slippage_abs,
-            "slippage_min_ticks": self._slippage_min_ticks,
-            "applied_slippage": slippage,
-            "final_fill_price": fill_price,
-            "filled_qty": filled_qty,
-            "requested_qty": qty,
-            "fees": fees,
-        }
+        details.update(
+            execution_mode="SHADOW", broker_call_blocked=True, raw_ltp=quote["price"], ltp_source=label,
+            latency_ms=self._latency_ms, slippage_bps=pricing.bps, slippage_abs=pricing.absolute,
+            slippage_min_ticks=pricing.minimum_ticks, final_fill_price=row.average_price,
+            filled_qty=row.filled_quantity, requested_qty=qty, fees=row.fees,
+            reserved_margin=pending.reserved, utilized_margin=self._balance().utilized,
+        )
         logger.info(
-            "shadow_fill_model_applied broker_account_id=%s symbol=%s side=%s status=%s requested_qty=%s filled_qty=%s raw_ltp=%.6f fill_price=%.6f applied_slippage=%.6f latency_ms=%s execution_mode=SHADOW broker_call_blocked=true",
-            self._account.broker_account_id,
-            request.symbol,
-            side.value,
-            status,
-            qty,
-            filled_qty,
-            raw_ltp,
-            fill_price,
-            slippage,
-            self._latency_ms,
+            "shadow_order status=%s source=%s depth=%s execution_mode=SHADOW broker_call_blocked=true",
+            row.status, details["price_source"], details["depth_source"],
         )
         return OrderResponse(
-            broker_order_id=broker_order_id,
-            status=status,
-            message="shadow_virtual_fill",
-            filled_quantity=filled_qty,
-            average_price=fill_price,
-            requested_quantity=qty,
-            execution_mode="SHADOW",
-            virtual=True,
-            details=details,
+            broker_order_id=oid, status=row.status, message="shadow_virtual_" + (
+                "fill" if row.filled_quantity else row.status.lower()
+            ), filled_quantity=row.filled_quantity, average_price=row.average_price, requested_quantity=qty,
+            execution_mode="SHADOW", virtual=True, details=details,
         )
+
+    def _requirement(self, row: OrderStatus, pending: _Remainder, units: int, price: float) -> float:
+        """Use the same short-option, futures and notional rules as the shared preflight."""
+        if not units:
+            return 0.0
+        from app.config.runtime_config import get_runtime_settings
+        from app.risk.capital_engine import CapitalEngine
+
+        config = get_runtime_settings(
+            tenant_id=self._account.tenant_id, broker_account_id=self._account.broker_account_id,
+            strategy_id=pending.strategy_id,
+        )
+        order = OrderRequest(
+            row.symbol, units, OrderSide(row.side), OrderType(row.order_type),
+            ProductType(row.product_type), TimeInForce.DAY,
+        )
+        estimate = CapitalEngine().estimate_order_requirement(
+            order=order, instrument_meta={"kind": pending.kind, "lot_size": pending.lot},
+            account_state={"reference_price": price}, config=config,
+        )
+        requirement = _safe_positive_float(estimate.required_capital)
+        if requirement is None:
+            raise ValueError("Unverified SHADOW margin")
+        return requirement
+
+    def _attempt(self, row: OrderStatus, pending: _Remainder, quote: dict, now: datetime, *, ioc=False) -> dict:
+        """Execute at most one slice. The reservation is replaced, never charged twice."""
+        side, kind = OrderSide(row.side), OrderType(row.order_type)
+        remaining = row.quantity - row.filled_quantity
+        qty = remaining if row.filled_quantity else pending.first_qty
+        price, details = execution_price(quote, side, qty, pending.lot, pending.pricing)
+        if price is None:
+            return details
+        marketable, pending.triggered = eligible(
+            kind, side, ltp=quote["price"], price=price, limit=pending.limit,
+            stop=pending.stop, triggered=pending.triggered,
+        )
+        details.update(triggered=pending.triggered, eligible=marketable)
+        if not marketable:
+            if ioc:
+                row.status = "CANCELLED"
+                return details
+            if row.order_id in self._remainders:
+                return details
+            qty = 0
+
+        current = self._positions.get(row.symbol)
+        net = current.quantity if current else 0
+        if current and current.product_type.value != row.product_type:
+            return {"reason": "product_mismatch"}
+        closing = abs(net) if net * (1 if side == OrderSide.BUY else -1) < 0 else 0
+        if pending.reduce_only and remaining > closing:
+            return {"reason": "exit_exceeds_position"}
+        opening = max(0, qty - closing)
+        rest = 0 if ioc else remaining - qty
+        # Resting entry orders reserve their full unexecuted size. Exits cannot reverse.
+        reserved_units = 0 if pending.reduce_only else rest
+        fee = (pending.fee_per_order if not row.filled_quantity else 0.0)
+        charge = fee + qty * pending.fee_per_unit if qty else 0.0
+        reserve_price = pending.limit or max(price, pending.stop or 0.0)
+        try:
+            added = self._requirement(row, pending, opening, price)
+            reserve = self._requirement(row, pending, reserved_units, reserve_price)
+        except Exception as exc:  # noqa: BLE001 - a failed provider must block the simulated entry
+            logger.error("shadow_margin_unavailable error=%s", type(exc).__name__)
+            return {"reason": "margin_unavailable"}
+        if reserved_units:
+            reserve += rest * pending.fee_per_unit + (0 if qty else fee)
+        previous = self._margin.get(row.symbol, 0.0)
+        released = previous * min(qty, closing) / closing if closing else 0.0
+        realized = 0.0
+        if closing:
+            realized = (price - current.avg_price) * min(qty, closing) * (1 if net > 0 else -1)
+        available = self._balance().available + pending.reserved + released + realized
+        if (opening or reserved_units) and not amount_at_least(available, added + reserve + charge):
+            return {"reason": "insufficient_margin", "available": available, "required": added + reserve + charge}
+        pending.reserved = reserve
+        if not qty:
+            return details
+
+        self._gross_realized_pnl += self._apply_fill_to_positions(
+            symbol=row.symbol, product_type=ProductType(row.product_type), side=side, qty=qty, fill_price=price,
+        )
+        if row.symbol in self._positions:
+            self._margin[row.symbol] = max(0.0, previous - released) + added
+        else:
+            self._margin.pop(row.symbol, None)
+        if closing and qty >= closing:
+            # Retire outstanding protective orders before a same-symbol re-entry.
+            for oid, other in list(self._remainders.items()):
+                if oid != row.order_id and other.reduce_only and self._orders[oid].symbol == row.symbol:
+                    self._orders[oid].status = "CANCELLED"
+                    self._orders[oid].updated_at = now.isoformat()
+                    del self._remainders[oid]
+        self._fees_total += charge
+        if not row.filled_quantity:
+            self._orders_filled += 1
+        row.average_price = ((row.average_price or 0.0) * row.filled_quantity + price * qty) / (
+            row.filled_quantity + qty
+        )
+        row.filled_quantity += qty
+        row.price = price
+        row.fees += charge
+        row.updated_at = now.isoformat()
+        if row.filled_quantity == row.quantity:
+            row.status = "FILLED"
+            self._fills_full += 1
+        else:
+            row.status = "CANCELLED" if ioc else "PARTIALLY_FILLED"
+            self._fills_partial += 1
+            pending.due = now + timedelta(milliseconds=pending.delay_ms)
+        logger.info(
+            "shadow_fill_model_applied status=%s side=%s qty=%d price=%.6f source=%s depth=%s "
+            "impact=%.6f execution_mode=SHADOW broker_call_blocked=true",
+            row.status, row.side, qty, price, details["price_source"], details["depth_source"], details["impact"],
+        )
+        return details
 
     async def cancel_order(
         self,
@@ -413,41 +497,44 @@ class ShadowBrokerClient(BrokerClient):
             )
 
     def _advance_orders(self) -> None:
-        """Resolve due DAY market orders on broker activity, under the account lock."""
-        if not self._remainders:
+        """Reprice DAY orders on each broker interaction under the account lock."""
+        if not self._remainders or not self.snapshot_verified:
             return
         now = self._clock.now_utc()
         changed = False
         for oid, pending in list(self._remainders.items()):
+            if oid not in self._remainders:
+                continue
             row = self._orders[oid]
             placed = datetime.fromisoformat(row.updated_at)
-            if now.astimezone(_IST).date() > placed.astimezone(_IST).date():
+            local, submitted = now.astimezone(_IST), placed.astimezone(_IST)
+            close = submitted.replace(hour=15, minute=30, second=0, microsecond=0)
+            if local.date() > submitted.date() or (
+                row.exchange in {"NSE", "BSE", "NFO", "BFO"} and submitted < close <= local
+            ):
                 row.status = "EXPIRED"
             elif now >= pending.due:
-                ltp, _ = self._resolve_reference_ltp(row.symbol, pending.token, now)
-                if ltp is None:
+                quote, _ = self._quote(row.symbol, pending.token, now)
+                if not quote:
                     continue
-                side = OrderSide(row.side)
-                price, _ = self._apply_slippage(ltp=ltp, side=side)
-                remaining = row.quantity - row.filled_quantity
-                self._gross_realized_pnl += self._apply_fill_to_positions(
-                    symbol=row.symbol, product_type=ProductType(row.product_type),
-                    side=side, qty=remaining, fill_price=price,
-                )
-                row.average_price = (
-                    row.average_price * row.filled_quantity + price * remaining
-                ) / row.quantity
-                row.price = price
-                row.filled_quantity = row.quantity
-                row.status = "FILLED"
-                charge = pending.fee_per_unit * remaining
-                row.fees += charge
-                self._fees_total += charge
-                self._fills_full += 1
+                latched = pending.triggered
+                result = self._attempt(row, pending, quote, now)
+                reason = result.get("reason")
+                if reason in {"invalid_book", "crossed_book", "invalid_depth", "missing_execution_side",
+                              "invalid_execution_price", "margin_unavailable"}:
+                    continue
+                if reason:
+                    row.status = "CANCELLED" if row.filled_quantity else "REJECTED"
+                    self._orders_rejected += 1
+                    logger.warning("shadow_pending_terminal status=%s reason=%s", row.status, reason)
+                elif not result["eligible"]:
+                    changed |= latched != pending.triggered
+                    continue
             else:
                 continue
             row.updated_at = now.isoformat()
-            del self._remainders[oid]
+            if row.status not in {"OPEN", "PARTIALLY_FILLED"}:
+                del self._remainders[oid]
             changed = True
         if changed:
             self._persist_state()
@@ -466,6 +553,9 @@ class ShadowBrokerClient(BrokerClient):
                 "fills_partial": self._fills_partial,
                 "open_positions": len(open_positions),
                 "open_qty": open_qty,
+                "utilized_margin": self._balance().utilized,
+                "reserved_margin": sum(p.reserved for p in self._remainders.values()),
+                "available_balance": self._balance().available,
                 "gross_realized_pnl": self._gross_realized_pnl,
                 "fees_total": self._fees_total,
                 "net_realized_pnl": self._gross_realized_pnl - self._fees_total,
@@ -490,30 +580,15 @@ class ShadowBrokerClient(BrokerClient):
         suffix = "" if self._fill_seed else f"-{uuid4().hex}"
         return f"SHADOW-{self._account.broker_account_id}-{self._order_sequence:08d}{suffix}"
 
-    def _resolve_reference_ltp(
-        self, symbol: str, token: Optional[str], now: datetime
-    ) -> tuple[Optional[float], str]:
-        # The requested limit/trigger is not evidence that a trade took place.
-        return dashboard_bus.get_fresh_contract_price(
-            symbol=symbol,
-            token=token,
-            as_of=now,
-            max_age_seconds=self._max_ltp_age_seconds,
-        )
-
-    def _apply_slippage(self, *, ltp: float, side: OrderSide) -> tuple[float, float]:
-        bps_slippage = abs(float(ltp)) * (self._slippage_bps / 10000.0)
-        min_tick_slippage = float(self._slippage_min_ticks) * float(self._tick_size)
-        slippage = max(bps_slippage + self._slippage_abs, min_tick_slippage)
-        if side == OrderSide.BUY:
-            raw_fill = ltp + slippage
-            rounded = math.ceil(raw_fill / self._tick_size) * self._tick_size
-        else:
-            raw_fill = ltp - slippage
-            rounded = math.floor(raw_fill / self._tick_size) * self._tick_size
-        if rounded <= 0:
-            rounded = self._tick_size
-        return float(rounded), float(abs(rounded - ltp))
+    def _restored_margin(self, row: dict, position: Position) -> float:
+        if "margin" in row:
+            value = _safe_positive_float(row["margin"])
+            if value is None and position.quantity:
+                raise ShadowSnapshotError("Unverified SHADOW holding margin")
+            return value or 0.0
+        # A legacy holding has no immutable lot or admission evidence. Until
+        # it closes, withhold the opening balance and permit risk reduction.
+        return self._virtual_balance_base if position.quantity else 0.0
 
     def _apply_fill_to_positions(
         self,
@@ -578,29 +653,49 @@ class ShadowBrokerClient(BrokerClient):
             return float(gross_realized)
 
     def _restore_remainder(self, order: OrderStatus, raw: Any) -> None:
-        # Never invent a schedule for an older or incomplete snapshot.
         if not isinstance(raw, dict):
             return
         try:
             due = datetime.fromisoformat(raw["due"])
             placed = datetime.fromisoformat(order.updated_at)
-            rate = _safe_float(raw["fee_per_unit"])
-            token = raw["token"]
-            if (
-                not due.tzinfo or not placed.tzinfo or due < placed
-                or rate is None or rate < 0
-                or (token is not None and not isinstance(token, str))
-                or order.execution_mode != "SHADOW" or not order.virtual
-                or order.status != "PARTIALLY_FILLED" or order.order_type != "MARKET"
-                or not 0 < order.filled_quantity < order.quantity or not order.average_price
-                or not order.symbol
-            ):
-                return
-            OrderSide(order.side)
+            kind, side = OrderType(order.order_type), OrderSide(order.side)
             ProductType(order.product_type)
-        except (KeyError, ValueError, TypeError):
+            if (not due.tzinfo or not placed.tzinfo or due < placed
+                    or order.execution_mode != "SHADOW" or not order.virtual or not order.symbol
+                    or order.status not in {"PARTIALLY_FILLED", "OPEN"}
+                    or not 0 <= order.filled_quantity < order.quantity
+                    or (order.status == "OPEN") != (order.filled_quantity == 0)
+                    or (order.filled_quantity and not order.average_price)):
+                return
+            if set(raw) == {"due", "token", "fee_per_unit"}:
+                # Earlier v2 snapshots only scheduled partial DAY market orders.
+                if kind != OrderType.MARKET or not order.filled_quantity:
+                    return
+                pending = _Remainder(
+                    due, raw["token"], raw["fee_per_unit"], 0, 1, self._pricing, None, None,
+                    False, False, order.filled_quantity, 0, 0, None, None,
+                )
+            else:
+                pending = _Remainder(**{**raw, "due": due, "pricing": Pricing(**raw["pricing"])})
+            model = pending.pricing
+            numeric = (pending.fee_per_unit, pending.fee_per_order, pending.reserved, *asdict(model).values())
+            if (any(type(n) not in (float, int) or not math.isfinite(n) or n < 0 for n in numeric)
+                    or model.tick <= 0 or type(pending.triggered) is not bool
+                    or type(pending.reduce_only) is not bool
+                    or pending.reduce_only and pending.reserved
+                    or type(pending.delay_ms) is not int or not 0 <= pending.delay_ms <= 86_400_000
+                    or type(pending.lot) is not int or pending.lot <= 0
+                    or type(pending.first_qty) is not int or not 0 < pending.first_qty <= order.quantity
+                    or (order.filled_quantity and pending.first_qty != order.filled_quantity)
+                    or any(v is not None and not isinstance(v, str)
+                           for v in (pending.token, pending.strategy_id, pending.kind))
+                    or any(v is not None and (type(v) not in (float, int) or not _safe_positive_float(v))
+                           for v in (pending.stop, pending.limit))
+                    or not valid_terms(kind, side, pending.limit, pending.stop)):
+                return
+        except (KeyError, ValueError, TypeError, OverflowError):
             return
-        self._remainders[order.order_id] = _Remainder(due, token, rate)
+        self._remainders[order.order_id] = pending
 
     def _load_state(self) -> None:
         path = self._state_path
@@ -665,9 +760,12 @@ class ShadowBrokerClient(BrokerClient):
                     )
                     if self.snapshot_verified:
                         self._restore_remainder(self._orders[oid], row.get("remainder"))
+            # Poll in submission order even if an older order was updated later.
+            self._remainders = dict(sorted(self._remainders.items()))
 
             raw_positions = payload.get("positions") if isinstance(payload, dict) else []
             self._positions.clear()
+            self._margin.clear()
             if isinstance(raw_positions, list):
                 for row in raw_positions:
                     if not isinstance(row, dict):
@@ -688,6 +786,8 @@ class ShadowBrokerClient(BrokerClient):
                         execution_mode=row.get("execution_mode"),
                         virtual=row.get("virtual") is True,
                     )
+
+                    self._margin[symbol] = self._restored_margin(row, self._positions[symbol])
 
             stats = payload.get("stats") if isinstance(payload, dict) else {}
             if isinstance(stats, dict):
@@ -732,11 +832,8 @@ class ShadowBrokerClient(BrokerClient):
                             "quantity": row.quantity,
                             "filled_quantity": row.filled_quantity,
                             "fees": row.fees,
-                            "remainder": {
-                                "due": pending.due.isoformat(),
-                                "token": pending.token,
-                                "fee_per_unit": pending.fee_per_unit,
-                            } if (pending := self._remainders.get(row.order_id)) else None,
+                            "remainder": {**asdict(pending), "due": pending.due.isoformat()}
+                            if (pending := self._remainders.get(row.order_id)) else None,
                             "average_price": row.average_price,
                             "price": row.price,
                             "exchange": row.exchange,
@@ -755,6 +852,7 @@ class ShadowBrokerClient(BrokerClient):
                             "symbol": pos.symbol,
                             "quantity": pos.quantity,
                             "avg_price": pos.avg_price,
+                            "margin": self._margin[pos.symbol],
                             "product_type": (
                                 pos.product_type.value
                                 if hasattr(pos.product_type, "value")
@@ -784,12 +882,8 @@ class ShadowBrokerClient(BrokerClient):
             )
             tmp_path.replace(path)
         except Exception as exc:
-            logger.warning(
-                "ShadowBrokerClient failed to persist state for broker_account_id=%s path=%s error=%s",
-                self._account.broker_account_id,
-                path,
-                exc,
-            )
+            self.snapshot_verified = False
+            raise ShadowSnapshotError("SHADOW write failed, reconciliation required") from exc
 
 
 __all__ = ["ShadowBrokerClient"]

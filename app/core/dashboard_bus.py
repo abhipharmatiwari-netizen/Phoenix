@@ -191,10 +191,25 @@ class DashboardBus:
         *,
         symbol: str,
         as_of: datetime,
-        max_age_seconds: Optional[float] = None,
-        token: Optional[str] = None,
+        max_age_seconds: float | None = None,
+        token: str | None = None,
         allow_token_only: bool = False,
-    ) -> tuple[Optional[float], str]:
+    ) -> tuple[float | None, str]:
+        tick, label = self.get_fresh_contract_tick(
+            symbol=symbol, as_of=as_of, token=token, max_age_seconds=max_age_seconds,
+            allow_token_only=allow_token_only,
+        )
+        return (tick["price"] if tick else None), label
+
+    def get_fresh_contract_tick(
+        self,
+        *,
+        symbol: str,
+        as_of: datetime,
+        max_age_seconds: float | None = None,
+        token: str | None = None,
+        allow_token_only: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
         """Resolve the contract and read the tick atomically across label rolls.
 
         The second value identifies the quote label or the reason it was rejected.
@@ -225,6 +240,9 @@ class DashboardBus:
             tick = self._last_ticks.get(label)
             if not tick:
                 return None, "missing_quote"
+            tick = dict(tick)
+            tick["lot_size"] = meta.get("lot_size")
+            tick["kind"] = meta.get("kind") or meta.get("instrument_type") or meta.get("segment")
             price, ts = tick.get("price"), tick.get("ts")
 
         try:
@@ -236,7 +254,8 @@ class DashboardBus:
         error = quote_age_error(symbol, ts, as_of=as_of, max_age_seconds=max_age_seconds)
         if error:
             return None, error
-        return price, label
+        tick["price"] = price
+        return tick, label
 
     # Return latest raw tick payload for a label.
     def get_last_tick(self, label: str) -> Optional[Dict[str, Any]]:
@@ -290,6 +309,8 @@ class DashboardBus:
     # Record the latest tick price and timestamp for a label.
     def record_tick(
         self, label: str, price: float, ts: datetime, *, reject_older: bool = False,
+        bid: float | None = None, ask: float | None = None,
+        bid_size: int | None = None, ask_size: int | None = None,
     ) -> bool:
         with self._lock:
             if reject_older:
@@ -303,6 +324,12 @@ class DashboardBus:
             tick["price"] = price
             tick.setdefault("open", price)
             tick["ts"] = ts
+            # Never carry an older book forward on a price-only packet.
+            for key, value in (("bid", bid), ("ask", ask), ("bid_size", bid_size), ("ask_size", ask_size)):
+                if value is None:
+                    tick.pop(key, None)
+                else:
+                    tick[key] = value
             return True
 
     # Record a closed bar and indicator values for a timeframe.

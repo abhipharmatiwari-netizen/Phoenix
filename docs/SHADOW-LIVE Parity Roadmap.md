@@ -295,7 +295,7 @@ The second cancellation loses the race to the scheduled fill. Both modes return 
 - `SHADOW_PARTIAL_FILL_PROB` still defaults to zero. When a split is selected, the first fill uses half the lots rounded down. A single known lot stays whole. Missing lot metadata falls back to individual units.
 - For DAY market orders, `SHADOW_PARTIAL_FILL_DELAY_MS` defaults to 1,000. The adapter checks for a due remainder on the next broker read, submission or matching cancellation. It prices the remaining units using a fresh contract quote and the configured slippage. The effective delay depends on polling. A stale or conflicting quote leaves the remainder pending. A change of trading date in India expires it. The model does not simulate an exchange close auction or order queue.
 - The virtual snapshot records the due time, contract token, cumulative fees and remaining per-unit fee rate. A legacy partial order without a schedule stays pending until reconciled or cancelled. Keep the same price and slippage settings during a replay. Cancellation preserves executed units and charges. An unknown order, wrong symbol or completed order cannot be cancelled.
-- SHADOW and LIVE both retain terminal reports in the full order snapshot and exclude filled orders from the active list. The lifecycle books one cumulative trade at the terminal report. Margin admission uses the shared capital policy. Reservation and release of utilized margin, bid/ask depth, market impact and eligibility of limit and stop orders remain open.
+- SHADOW and LIVE both retain terminal reports in the full order snapshot and exclude filled orders from the active list. The lifecycle books one cumulative trade at the terminal report. See Phase 5 below for margin, liquidity and order eligibility.
 
 ### Finding the first difference
 
@@ -332,6 +332,43 @@ The [PostgreSQL scenarios](../tests/integration/test_mode_checkpoint_postgres.py
 The PostgreSQL path commits the processed marker, P&L snapshot and trade together. A routed submission also completes its matching outbox row in that transaction. Acknowledged order IDs cannot be replaced by another order with the same symbol, side and quantity. Position projections and ownership still reconcile separately against fresh account evidence. A manual execution keeps the `__external__` ledger attribution and can reduce a unique, compatible opening basis. An unavailable ownership lookup defers the import.
 
 Run the PostgreSQL and Docker commands above from the repository root. To repeat just the four Phase 4 database cases, set `$env:PYTEST_ADDOPTS = '-k phase4'` before the PostgreSQL command and remove that temporary setting afterwards. The checks cover the tested restart boundaries. Market sessions, real broker latency, rollback and promotion remain in Phase 8.
+
+## Phase 5 virtual execution on 21 December 2026
+
+The [SHADOW adapter](../app/brokers/shadow_client.py) owns simulation. The [pricing functions](../app/brokers/shadow_execution.py) use one fresh, matching contract tick after the configured latency. Buys use the ask and sells use the bid. An Angel SNAP_QUOTE packet supplies the best available price and displayed units for each side. The feed subscription is unchanged. A newer price-only packet clears both sides. Missing requested sides in a one-sided book, invalid sizes and crossed quotes prevent immediate execution.
+
+When both sides are absent, fills use LTP with half the configured fallback spread on the adverse side. Default fallback spread is zero. Missing size uses the configured fallback units. Zero means unknown depth and no additional size impact. Each lot or fraction beyond known depth costs one additional tick by default. The price also includes the existing 2.5 basis points of slippage with a one-tick minimum and adverse rounding. One tick defaults to ₹0.05. This top-of-book model does not reconstruct an exchange queue, consume liquidity across accounts or guarantee a broker fill.
+
+DAY limits wait for an eligible effective price. A stop latches on LTP, then a stop-limit also requires its limit. The adapter samples on reads, placements and cancellations, so an intrapoll price excursion can be missed. Resting orders expire on the next trading date or on crossing 15:30 IST for NSE, BSE, NFO and BFO. A due fill wins a cancellation race. IOC cancels any unfilled balance. A stored order keeps its pricing, trigger, split, fee and reservation terms across a restart. Unverified pending records block new exposure. A legacy holding with no recorded margin withholds the opening balance until it closes.
+
+Available funds equal the initial balance plus realized gross P&L, less charged fees, held margin and outstanding entry reservations. The adapter uses the existing capital estimator and account settings. It checks again at execution, releases unused reservations on cancellation and reduces held margin as units close. A verified reduce-only order cannot reverse a position. Estimates exclude portfolio offsets and exchange-specific margin calculations. Fees and random partial fills remain zero by default until configured. The [SHADOW Compose overlay](../docker-compose.shadow.yml) lists all deployment defaults. Use `SHADOW_RNG_SEED` only with an isolated replay book. The deployed book keeps collision-resistant order IDs.
+
+### Repeatability evidence
+
+The [fixed-stream test](../tests/integration/test_shadow_execution_model.py) buys 60 units in two lots with a seed of 406. It starts at ₹100, moves to ₹101 after 100 ms and observes ₹102 after 1.2 seconds. A restart separates the fills. The baseline forces a split, zero latency, zero spread, zero slippage and zero impact. The fallback size is 15 units. Only the named input changes in each row.
+
+| Changed input | Average buy | Total fees | Margin held | Explanation |
+| --- | ---: | ---: | ---: | --- |
+| None, repeated | ₹101.00 | ₹0 | ₹6,060 | Equal lots at ₹100 and ₹102 |
+| 150 ms latency | ₹101.50 | ₹0 | ₹6,090 | First fill sees the uptick |
+| Two-tick spread | ₹101.05 | ₹0 | ₹6,063 | Half the spread on both buys |
+| Two impact ticks per excess lot | ₹101.10 | ₹0 | ₹6,066 | Each slice exceeds displayed size |
+| ₹2 per order | ₹101.00 | ₹2 | ₹6,060 | Fixed charge applies once |
+| ₹0.10 per unit | ₹101.00 | ₹6 | ₹6,060 | Charges follow executed quantity |
+| No split | ₹100.00 | ₹0 | ₹6,000 | Both lots execute immediately |
+
+Run the two test files below and the isolated Docker smoke command above from the repository root.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/integration/test_shadow_execution_model.py tests/ops/test_shadow_session_review.py
+.\.venv\Scripts\python.exe -I -B scripts/ops/shadow_session_review.py --preview
+```
+
+### Trading session review
+
+The [local reviewer](../scripts/ops/shadow_session_review.py) and [read-only probe](../scripts/ops/shadow_session_probe.py) inspect Docker logs, public readiness, SHADOW mode, safety, open exposure, the execution checkpoint, trade markers and ledger. The opening review covers 08:55–09:00 IST. Hourly windows end at 10:00 through 15:00. The closing review covers the last half hour, writes a daily report, updates the local checklist and opens or updates a GitHub issue per distinct finding. A 15:40 retry only handles incomplete work. Later runs can backfill retained logs and flag missing snapshots. Reports use fixed classifications and aggregates. Raw logs, account identifiers and credentials stay local.
+
+The Windows task `Phoenix SHADOW reviews 2026-12-21` uses the signed-in user's Docker Desktop, Python environment and GitHub CLI. Keep the PC awake and connected. The [installer](../scripts/ops/install-shadow-reviews.ps1) selects ten weekdays from the supplied start date, excluding NSE and BSE holidays listed in the repository. The registered dates are 21–24 and 28–31 December 2026, then 1 and 4 January 2027. Verify later calendar changes separately. The [first report](observations/SHADOW-2026-12-21.md) covers the earlier image. Market observation of Phase 5 starts with the next session.
 
 ## Delivery sequence
 

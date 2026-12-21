@@ -1353,13 +1353,32 @@ def _queue_market_tick(message, *, event_queue, tick_dispatcher, metrics, proces
     _set_tick_flow_metrics(metrics, event_queue=event_queue, tick_dispatcher=tick_dispatcher)
 
 
-def _publish_market_tick(*, label, meta, ltp, quote_time, now, metrics):
+def _top_of_book(message: dict) -> dict:
+    """Angel SNAP_QUOTE prices use the same scale as the stream's LTP."""
+    book = {}
+    for side, field, best in (("bid", "best_5_buy_data", max), ("ask", "best_5_sell_data", min)):
+        levels = message.get(field)
+        if not isinstance(levels, list):
+            continue
+        valid = [(row["price"], row["quantity"]) for row in levels if isinstance(row, dict)
+                 and type(row.get("price")) is int and row["price"] > 0
+                 and type(row.get("quantity")) is int and row["quantity"] > 0]
+        if valid:
+            price = best(p for p, _ in valid)
+            book[side] = price / 100.0
+            book[side + "_size"] = sum(qty for p, qty in valid if p == price)
+    return book
+
+
+def _publish_market_tick(*, label, meta, ltp, quote_time, now, metrics, message=None):
     """Validate before updating any strategy, indicator, risk or exit consumer."""
     symbol = meta.get("symbol") or meta.get("tradingsymbol") or meta.get("trading_symbol") or label
     reason = quote_age_error(symbol, quote_time, as_of=now)
     if not math.isfinite(ltp) or ltp <= 0:
         reason = "invalid_price"
-    if not reason and not dashboard_bus.record_tick(label, ltp, quote_time, reject_older=True):
+    if not reason and not dashboard_bus.record_tick(
+        label, ltp, quote_time, reject_older=True, **(_top_of_book(message) if message else {}),
+    ):
         reason = "out_of_order"
     if reason:
         metrics.inc_counter("stream_quote_rejected_total", labels={"reason": reason})
@@ -4605,7 +4624,7 @@ def stream_multi_instruments(
         # logger.debug(f"✅ [WINDOW] {label} in trading window, processing")
         
         if not _publish_market_tick(label=label, meta=meta or {}, ltp=ltp, quote_time=quote_time,
-                                    now=ts, metrics=tick_metrics):
+                                    now=ts, metrics=tick_metrics, message=message):
             return
         last_prices[label] = ltp
         executed_tokens_tracker.on_tick(label, ltp)

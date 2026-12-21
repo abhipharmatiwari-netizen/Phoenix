@@ -6,7 +6,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 
 ## Progress on 21 December 2026
 
-**46 of 58 boxes checked.** The 12 open boxes include four phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**49 of 58 boxes checked.** The nine open boxes include three phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
@@ -15,7 +15,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 | 2 · Valuation | 10/10 | Verified with decoded packets and controlled delays. Market-hour observation remains in Phase 8. |
 | 3 · Risk | 8/8 | Matched decisions at the inspected limits and verified failure handling in isolated storage. |
 | 4 · Lifecycle | 7/7 | Verified external and virtual closes, ownership, re-entry and end-of-day recovery in paired database tests. |
-| 5 · Execution model | 1/4 | Margin utilization, price eligibility, depth and timing |
+| 5 · Execution model | 4/4 | Replayed price eligibility, size, margin and timing across restarts. Market observation continues in Phase 8. |
 | 6 · Comparison | 4/5 | CI enforcement and comparison across complete sessions |
 | 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
 | 8 · Release | 1/7 | Historical replay, staging, rollback and market observation |
@@ -89,10 +89,11 @@ A checked box records a verified result within the stated scope. Leave partial w
 ## Phase 5 · Virtual execution model
 
 - [x] Keep simulated fills inside the broker adapter. Test side-dependent slippage, partial-fill support and persisted virtual state. Repeat the same seeded immediate fills across restarts and vary slippage independently.
-- [ ] Model latency, bid/ask, spread, impact and limit/trigger eligibility. Disclose missing depth and fallback assumptions.
-- [ ] Model partial fills over time, fees, margin and cancellation outcomes with repeatable settings.
-  - DAY market orders now support scheduled remainders, cumulative fees, cancellation, expiry on date change and saved progress. The shared capital gate checks available margin. The adapter still reports zero utilized margin, so reservation and release of margin across orders remain open.
-- [ ] **Phase gate** — Reproduce fills from the same stream and seed. Vary one assumption at a time and explain the differences.
+- [x] Model latency, bid/ask, spread, impact and limit/trigger eligibility. Disclose missing depth and fallback assumptions.
+- [x] Model partial fills over time, fees, margin and cancellation outcomes with repeatable settings.
+  - [Execution model tests](../tests/integration/test_shadow_execution_model.py) verify adverse pricing, trigger persistence, cancellation, expiry, immediate-or-cancel orders, reservation, gap checks and margin release. [Docker smoke](../scripts/smoke/shadow_restart.py) checks balances across two restarts.
+- [x] **Phase gate** — Reproduce fills from the same stream and seed. Vary one assumption at a time and explain the differences.
+  - [Phase 5 evidence](<SHADOW-LIVE Parity Roadmap.md#phase-5-virtual-execution-on-21-december-2026>) records the fixed stream, changed assumptions and expected results.
 
 ## Phase 6 · Automated comparison
 
@@ -128,6 +129,7 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 | Date | Scope | Evidence |
 | --- | --- | --- |
+| 21 Dec 2026 | Phase 5 | The controlled 60-unit replay repeated the same IDs, quantities, prices, fees and times. A 150 ms wait increased the average buy from ₹101 to ₹101.50. The same stream with only a ₹2 order fee still averaged ₹101. |
 | 21 Dec 2026 | Phase 4 lifecycle | All four paired PostgreSQL cases passed. A ledger failure and a failure after the outbox update both rolled back. Recovery sent no replacement order. Each mode booked four #405 trades, realized ₹762 and sent one end-of-day cover. The manual and equivalent virtual closes each realized ₹200. |
 | 20 Dec 2026 | Phase 3 risk gate | 166 focused checks passed within the local CI selection of 3,175 passes and 19 skips. All 17 opt-in database tests passed separately. Two strategy identifier cases had no parameters. Both modes matched across five exit orderings at two sets of thresholds. Read-only checks confirmed the deployed loss and capital settings. The backend was left unchanged. |
 | 20 Dec 2026 | Phase 0 historical replay | Two identical captures of 6,882 events. The [replay](../scripts/replay/replay_parity_session.py) matched 17 fills and reproduced 519 zero heartbeats. Recent bar closes gave nonzero estimates for 61. The remaining 458 lacked sufficient evidence. |
@@ -144,3 +146,7 @@ Review any replacement of the router or risk manager, new service, storage redes
 | 19 Dec 2026 | PostgreSQL restart and peak recovery | Eight additional [isolated tests](../tests/integration/test_mode_checkpoint_postgres.py) passed, including the earlier database checks. Four workers stopped abruptly around commit in either direction. [Migration 028](../migrations/028_profit_lock_peak_observation.sql) preserved an older peak without using it to exit. Reloaded P&L stayed separate at −₹300 LIVE and +₹750 SHADOW for one synthetic account. No real orders or deployment changes. |
 | 20 Dec 2026 | Order lifecycle and first difference | 1,312 tests passed across 104 selected files. One Starlette warning concerned per-request test cookies in the existing auth suite. The [order replay](../tests/integration/test_order_lifecycle_parity.py) verified ₹290 or ₹884 net profit depending on which side of the cancellation deadline executed. Both modes re-entered with one 60-unit short. The [EMA20 comparison](../tests/integration/test_ema20_mode_replay.py) located a 25-paisa difference at the second fill and a one-tick difference at entry. |
 | 20 Dec 2026 | Database and Docker | Nine additional [PostgreSQL checks](../tests/integration/test_mode_checkpoint_postgres.py) passed, including applying [migration 029](../migrations/029_dashboard_users.sql) twice, preserving an existing row and rejecting a duplicate email. The [Docker smoke test](../scripts/smoke/shadow_restart.py) verified all 31 migrations, an empty users table and three healthy and ready boots. The second restart retained a single 60-unit fill at ₹105 with ₹8 charged. No deployed data, containers or broker were used. |
+
+## SHADOW trading session observations
+
+- [2026-12-21](observations/SHADOW-2026-12-21.md) · 8/8 windows · previous image `a7281fc` · 20 virtual fills, ₹1,116.75 realized, flat at close. Seven automatic findings and one report correction are tracked in #407–#414. This session predates Phase 5.
