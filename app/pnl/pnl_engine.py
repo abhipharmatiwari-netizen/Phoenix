@@ -54,6 +54,7 @@ from app.data.bq_persister import insert_daily_pnl_snapshot
 from app.pnl.state_store import (
     InMemoryPnLStateStore,
     PnLStateStore,
+    PostgresPnLStateStore,
 )
 
 logger = logging.getLogger(__name__)
@@ -153,8 +154,10 @@ class PnLEngine:
         tenant_id: TenantId,
         broker_account_id: BrokerAccountId,
         strategy_id: StrategyId,
+        *,
+        store: Optional[PnLStateStore] = None,
     ) -> PnLSnapshot:
-        snap = self._state_store.get_snapshot(
+        snap = (store if store is not None else self._state_store).get_snapshot(
             tenant_id=tenant_id,
             broker_account_id=broker_account_id,
             strategy_id=strategy_id,
@@ -284,31 +287,61 @@ class PnLEngine:
         if not event.qty:
             return 0.0
         with self._fill_lock:
-            snap = self._find_manual_close_basis(event) if event.match_account_position else None
-            snap = snap or self._get_or_create_snapshot(
-                event.tenant_id, event.broker_account_id, event.strategy_id
-            )
-            self._reset_if_new_day(snap, event.trade_time)
-            if event.reduce_only:
-                basis = snap.open_positions.get(event.position_key)
-                if (basis is None or basis.qty * event.qty >= 0
-                        or abs(event.qty) > abs(basis.qty)
-                        or not math.isfinite(basis.average_price) or basis.average_price <= 0):
-                    logger.warning("PnL exit has no matching opening basis; reconciliation required")
-                    return 0.0
-            snap.cash_flow -= event.qty * event.price + event.fees
-            realized_before = snap.realized_pnl
-            self._apply_fill_to_basis(snap, event)
-            realized = snap.realized_pnl - realized_before
-            snap.as_of = event.trade_time
-            snap.freshness_updated_at = event.trade_time
-            snap.freshness_source = "trade"
-            self._state_store.upsert_snapshot(snap)
-        self._persist_snapshot(snap)
+            snap, realized = self._book_trade(event, self._state_store)
+        if snap is not None:
+            self._persist_snapshot(snap)
         return realized
 
-    def _find_manual_close_basis(self, event: TradeEvent) -> PnLSnapshot | None:
-        snapshots = self._state_store.list_account_snapshots(
+    def _book_trade(self, event: TradeEvent, store: PnLStateStore) -> tuple[PnLSnapshot | None, float]:
+        snap = self._find_manual_close_basis(event, store) if event.match_account_position else None
+        snap = snap or self._get_or_create_snapshot(
+            event.tenant_id, event.broker_account_id, event.strategy_id, store=store,
+        )
+        self._reset_if_new_day(snap, event.trade_time)
+        if event.reduce_only:
+            basis = snap.open_positions.get(event.position_key)
+            if (basis is None or basis.qty * event.qty >= 0
+                    or abs(event.qty) > abs(basis.qty)
+                    or not math.isfinite(basis.average_price) or basis.average_price <= 0):
+                logger.warning("PnL exit has no matching opening basis; reconciliation required")
+                return None, 0.0
+        snap.cash_flow -= event.qty * event.price + event.fees
+        realized_before = snap.realized_pnl
+        self._apply_fill_to_basis(snap, event)
+        realized = snap.realized_pnl - realized_before
+        snap.as_of = event.trade_time
+        snap.freshness_updated_at = event.trade_time
+        snap.freshness_source = "trade"
+        store.upsert_snapshot(snap)
+        return snap, realized
+
+    @property
+    def uses_postgres(self) -> bool:
+        return isinstance(self._state_store, PostgresPnLStateStore)
+
+    def book_postgres_fill(self, event: TradeEvent, *, dsn: str, claim, write_ledger) -> bool:
+        """Commit a durable claim, its basis change and its ledger row together."""
+        from app.data.postgres import connect_with_retry
+
+        if not isinstance(self._state_store, PostgresPnLStateStore) or not event.qty:
+            raise ValueError("Expected PostgreSQL and a nonzero fill")
+        with self._fill_lock, connect_with_retry(dsn, autocommit=False) as conn:
+            store = self._state_store.for_fill(conn, dsn=dsn)
+            # Different order IDs may still update the same account basis.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                         (str(event.tenant_id), str(event.broker_account_id)))
+            if not claim(conn):
+                return False
+            snap, realized = self._book_trade(event, store)
+            if snap is None:
+                raise ValueError("Unmatched closing fill needs reconciliation")
+            write_ledger(conn, realized)
+        # Publish only after the transaction has committed.
+        self._persist_snapshot(snap)
+        return True
+
+    def _find_manual_close_basis(self, event: TradeEvent, store: PnLStateStore) -> PnLSnapshot | None:
+        snapshots = store.list_account_snapshots(
             tenant_id=event.tenant_id, broker_account_id=event.broker_account_id
         )
         matches = [snap for snap in snapshots if event.position_key in snap.open_positions]

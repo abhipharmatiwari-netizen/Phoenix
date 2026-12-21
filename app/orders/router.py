@@ -60,7 +60,9 @@ from app.orders.order_idempotency_store import InMemoryOrderIdempotencyStore
 from app.orders.order_outbox import (
     OrderOutboxRecord,
     OrderSubmissionOutbox,
+    PostgresOrderSubmissionOutbox,
     build_order_submission_outbox,
+    response_needs_booking,
 )
 from app.orders.order_state import (
     classify_broker_status,
@@ -792,6 +794,10 @@ class OrderRouter:
             submission_key, response.status, classified.value, canonical_outbox_status,
         )
         try:
+            options = {}
+            if (isinstance(self._submission_outbox, PostgresOrderSubmissionOutbox)
+                    and getattr(self._order_lifecycle, "uses_postgres_fill_booking", False) is True):
+                options["await_fill_booking"] = True
             return self._submission_outbox.record_response(
                 tenant_id=tenant_id,
                 broker_account_id=broker_account_id,
@@ -800,6 +806,7 @@ class OrderRouter:
                 response=response,
                 updated_at=self._clock.now_utc(),
                 recovery_action=recovery_action,
+                **options,
             )
         except Exception:
             logger.exception(
@@ -845,6 +852,9 @@ class OrderRouter:
             for order in orders or []:
                 if str(getattr(order, "order_id", "") or "").strip() == broker_order_id:
                     return order
+            # A re-entry may look identical. An acknowledged order must
+            # never adopt a different broker ID by symbol, side and size.
+            return None
 
         request = record.as_order_request()
         created_at = record.created_at.astimezone(timezone.utc)
@@ -881,9 +891,9 @@ class OrderRouter:
         *,
         record: OrderOutboxRecord,
         snapshot_order: Optional[Any] = None,
-    ) -> None:
+    ) -> bool:
         if self._order_lifecycle is None:
-            return
+            return True
         response = self._build_rehydration_response(
             record,
             broker_order_id=(
@@ -918,11 +928,13 @@ class OrderRouter:
                     snapshot_order,
                     transition_source="startup_recovery",
                 )
+            return True
         except Exception:
             logger.exception(
                 "OrderRouter: failed to rehydrate lifecycle from outbox submission_key=%s",
                 record.submission_key,
             )
+            return False
 
     # Record order metadata to BigQuery (best effort).
     def _record_order_to_bq(
@@ -1980,6 +1992,15 @@ class OrderRouter:
                 summary["deferred"] += 1
                 continue
 
+            # A stale OPEN poll must not replace an acknowledged fill that
+            # was awaiting its database transaction when the worker stopped.
+            stored = record.as_order_response() if record.status == "ACKED" else None
+            if (stored and response_needs_booking(stored) and stored.average_price
+                    and stored.broker_order_id == record.broker_order_id):
+                restored = self._rehydrate_lifecycle_from_outbox(record=record)
+                summary["rehydrated" if restored else "deferred"] += 1
+                continue
+
             snapshot_orders = (
                 self._state_store.get_order_snapshot(broker_account_id)
                 or self._state_store.get_orders(broker_account_id)
@@ -2002,6 +2023,7 @@ class OrderRouter:
                     message="recovered_from_broker_snapshot",
                     filled_quantity=int(getattr(matched_order, "filled_quantity", 0) or 0),
                     average_price=getattr(matched_order, "average_price", None),
+                    details={"fees": getattr(matched_order, "fees", None) or 0.0},
                     execution_mode=runner_mode,
                     virtual=getattr(matched_order, "virtual", None),
                 )
@@ -2016,11 +2038,11 @@ class OrderRouter:
                     )
                     or record
                 )
-                self._rehydrate_lifecycle_from_outbox(
+                restored = self._rehydrate_lifecycle_from_outbox(
                     record=updated_record,
                     snapshot_order=matched_order,
                 )
-                summary["adopted"] += 1
+                summary["adopted" if restored else "deferred"] += 1
                 continue
 
             if record.status == "PENDING":
@@ -2056,8 +2078,8 @@ class OrderRouter:
                         )
                         or record
                     )
-                    self._rehydrate_lifecycle_from_outbox(record=updated_record)
-                    summary["replayed"] += 1
+                    restored = self._rehydrate_lifecycle_from_outbox(record=updated_record)
+                    summary["replayed" if restored else "deferred"] += 1
                 except Exception as exc:
                     self._record_outbox_submit_error(
                         tenant_id=tenant_id,
@@ -2074,8 +2096,8 @@ class OrderRouter:
                 continue
 
             if record.status == "ACKED":
-                self._rehydrate_lifecycle_from_outbox(record=record)
-                summary["rehydrated"] += 1
+                restored = self._rehydrate_lifecycle_from_outbox(record=record)
+                summary["rehydrated" if restored else "deferred"] += 1
                 continue
 
             summary["deferred"] += 1

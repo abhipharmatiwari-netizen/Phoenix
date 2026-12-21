@@ -112,7 +112,7 @@ def _isolated_database():
                 "-o", f"-h 127.0.0.1 -p {port}", "start")
             with psycopg.connect(dsn) as conn:
                 assert Path(conn.execute("SHOW data_directory").fetchone()[0]).samefile(data)
-                for n in ("001", "008", "009", "012", "013", "027", "027", "028", "028"):
+                for n in ("001", "008", "009", "012", "013", "016", "027", "027", "028", "028"):
                     sql, = (ROOT / "migrations").glob(n + "_*.sql")
                     conn.execute(sql.read_text(encoding="utf-8-sig"))
                     if n == "013":
@@ -566,3 +566,296 @@ asyncio.run(_boot_transition(sys.stdin.read(), *sys.argv[1:]))
                 )
                 if result.returncode:
                     pytest.fail(f"{source} {step} failed: {result.stderr[-1200:]}")
+
+
+@pytest.fixture(scope="module")
+def phase4_database():
+    # Startup recovery scans all active accounts, including other test fixtures.
+    yield from _isolated_database()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypatch, mode):
+    """Replay #405 plus an EOD retry using real database stores and no broker."""
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from app.brokers.base import OrderPurpose, OrderSide, OrderStatus
+    from app.core.clock import SimulatedClock
+    from app.core.dashboard_bus import DashboardBus, dashboard_bus
+    from app.data import trade_store_postgres
+    from app.data.state_store import StateStore
+    from app.hub.exit_engines import EODExitEngine
+    from app.orders.interceptors import PositionOwnershipInterceptor
+    from app.orders.position_authority_recovery import auto_recover_broker_flat_zero_qty_records
+    from app.orders.router import OrderRouter
+
+    cluster = phase4_database
+    monkeypatch.setattr("app.data.postgres.get_control_plane_dsn", lambda *_: cluster)
+    monkeypatch.setenv("TRADE_MODE", mode)
+    monkeypatch.setenv("ORDER_TRADE_CSV_ENABLED", "false")
+    monkeypatch.setenv("ORDER_CSV_ENABLED", "false")
+    monkeypatch.setenv("TRADE_CSV_ENABLED", "false")
+    monkeypatch.setattr("app.orders.order_lifecycle.insert_trade_record", lambda *a, **kw: None)
+    monkeypatch.setattr("app.pnl.pnl_engine.insert_daily_pnl_snapshot", lambda _: None)
+    monkeypatch.setattr("app.orders.position_authority_recovery.emit_audit_event", lambda **kw: None)
+    monkeypatch.setattr(OrderRouter, "_record_order_to_bq", lambda *a, **kw: None)
+    monkeypatch.setattr(dashboard_bus, "__dict__", DashboardBus().__dict__)
+    settings = SimpleNamespace(default_time_zone="Asia/Kolkata", position_ownership_enabled=True,
+                               position_ownership_allow_system_exit=True, order_router_enforce_idempotency=True,
+                               enable_eod_exit=True, eod_exit_time="15:20", eod_cancel_open_orders_enabled=False)
+    monkeypatch.setattr("app.orders.router.get_settings", lambda: settings)
+    monkeypatch.setattr("app.orders.router.get_runtime_settings", lambda **kwargs: settings)
+    owner = "ema20_strategy"
+    account = "phase4-" + mode
+    scope = {"tenant_id": "t", "broker_account_id": account}
+    virtual = mode == "SHADOW"
+    entry = replace(request(), origin_execution_mode=mode, symbol_token="123")
+    key, _ = derive_contract_key(entry)
+    dashboard_bus.set_instrument_meta({entry.position_label: {
+        "symbol": entry.symbol, "token": "123", "lot_size": 30, "exchange": "NFO",
+    }})
+    clock = SimulatedClock(datetime.now(UTC).replace(hour=9, minute=49, second=59, microsecond=0))
+    runner = SimpleNamespace(**scope, runtime_mode=mode, is_running=True, place_order=AsyncMock())
+    hub = SimpleNamespace(get_runner=lambda _: runner)
+    table = "shadow_phase4_pnl" if virtual else "phase4_pnl"
+
+    def boot():
+        state = StateStore()
+        pnl = PnLEngine(state_store=PostgresPnLStateStore(dsn=cluster, table_name=table), clock=clock)
+        pnl.ensure_account_snapshot(**scope)
+        markers = PostgresProcessedTradeStore(dsn=cluster)
+        ownership = PositionOwnershipStore(backend=PostgresPositionOwnershipBackend(dsn=cluster))
+        outbox = PostgresOrderSubmissionOutbox(dsn=cluster)
+        shared = {"state_store": state, "pnl_engine": pnl, "position_ownership_store": ownership,
+                  "submission_outbox": outbox, "clock": clock}
+        service = OrderLifecycleService(**shared, processed_store=markers)
+        with psycopg.connect(cluster) as conn:
+            service.load_position_records(conn)
+        router = OrderRouter(**shared, hub=hub, capital_engine=None, risk_engine=None, profit_engine=None,
+                             order_lifecycle=service, interceptors=(PositionOwnershipInterceptor(store=ownership),))
+        return SimpleNamespace(state=state, pnl=pnl, markers=markers, service=service, ownership=ownership,
+                               router=router, outbox=outbox)
+
+    def register(c, oid, req, price, *, strategy=owner):
+        args = {**scope, "strategy_id": strategy}
+        ack = OrderResponse(oid, "FILLED", "fixture", filled_quantity=30, average_price=price,
+                            execution_mode=mode, virtual=virtual)
+        c.outbox.reserve_submission(**args, submission_key=oid, hub_order_id="hub-" + oid, order_req=req,
+                                    contract_key=key, ownership_strategy_id=owner, created_at=clock.now_utc())
+        c.router._record_outbox_response(**args, submission_key=oid, response=ack)
+        c.service.register_submission(**args, hub_order_id="hub-" + oid, order_req=req,
+                                      contract_key=key, ownership_strategy_id=owner, response=ack)
+
+    def fresh(c, positions):
+        ts = (clock.now_utc() if positions else datetime.now(UTC)).isoformat()
+        c.state.set_positions(account, positions)
+        c.state.update_positions_status(account, status="OK", last_ok_ts=ts, last_count=len(positions),
+                                        error_reason=None, blocked_ts=None, retry_after_seconds=None)
+        c.state.update_orders_ok_ts(account, last_ok_ts=ts)
+
+    def rows():
+        with psycopg.connect(cluster) as conn:
+            return conn.execute("SELECT trade_id, realized_pnl, strategy_id, execution_mode, virtual "
+                                "FROM trades WHERE broker_account_id=%s ORDER BY price DESC", (account,)).fetchall()
+
+    c = boot()
+    # Fail after both the processed marker and P&L snapshot have been written.
+    def abort(*args):
+        raise RuntimeError("ledger unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trade_store_postgres, "insert_confirmed_fill", abort)
+        with pytest.raises(RuntimeError, match="ledger unavailable"):
+            register(c, "s1", entry, 875.20)
+        assert not c.markers.is_processed(account, "s1") and not rows()
+        assert not c.pnl.get_snapshot("t", account, owner)
+        assert (await boot().router.recover_submission_outbox())["deferred"] == 1
+    complete = PostgresOrderSubmissionOutbox.mark_terminal_by_broker_order
+
+    def fail_after_update(self, **kwargs):
+        assert complete(self, **kwargs) is not None
+        raise RuntimeError("worker interrupted before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresOrderSubmissionOutbox, "mark_terminal_by_broker_order", fail_after_update)
+        assert (await boot().router.recover_submission_outbox())["deferred"] == 1
+    assert not c.markers.is_processed(account, "s1") and not rows()
+    assert not c.pnl.get_snapshot("t", account, owner)
+    assert [r.status for r in c.outbox.list_active_submissions()] == ["ACKED"]
+    c = boot()
+    c.state.set_orders(account, [OrderStatus("s1", entry.symbol, "SELL", "OPEN", "MARKET", "INTRADAY",
+                                             30, 0, None, execution_mode=mode, virtual=virtual)])
+    assert (await c.router.recover_submission_outbox())["rehydrated"] == 1
+    assert not c.outbox.list_active_submissions()
+    assert (await c.router.recover_submission_outbox())["scanned"] == 0
+    runner.place_order.assert_not_awaited()
+    prior = next(p for p in c.service.list_position_records() if p.account_id == account)
+    assert prior.net_qty == -30
+    cover = replace(entry, purpose=OrderPurpose.EXIT, side=OrderSide.BUY)
+    register(c, "b1", cover, 853.15, strategy="system::position_trailing_lock")
+    assert c.pnl.get_current_realized_pnl("t", account) == pytest.approx(661.50)
+    fresh(c, [])
+    # The stale OPEN poll still prevents declaring this generation flat.
+    assert auto_recover_broker_flat_zero_qty_records(
+        lifecycle=c.service, state_store=c.state, persist=False, broker_account_id=account,
+    )["recovered"] == 0
+    c.state.set_orders(account, [])
+    fresh(c, [])
+    assert auto_recover_broker_flat_zero_qty_records(
+        lifecycle=c.service, state_store=c.state, persist=False, broker_account_id=account,
+    )["recovered"] == 1
+    assert not c.ownership.get_owner(**scope, contract_key=key)
+    register(c, "s2", entry, 877.65)
+    current = next(p for p in c.service.list_position_records() if p.account_id == account)
+    assert current.position_id != prior.position_id
+    assert (current.net_qty, current.avg_open_price) == (-30, 877.65)
+    assert c.ownership.get_owner(**scope, contract_key=key) == owner
+    held = c.state.get_positions(account)
+    assert len(held) == 1 and held[0].quantity == -30
+    held[0].symbol_token, held[0].lot_size, held[0].exchange = "123", 30, "NFO"
+    fresh(c, held)
+    runner.place_order.return_value = OrderResponse("b2", "OPEN", "pending", execution_mode=mode, virtual=virtual)
+
+    def eod(c):
+        return EODExitEngine(settings=settings, state_store=c.state, order_router=c.router, clock=clock)
+
+    engine = eod(c)
+    await engine.maybe_force_exit_all([runner])
+    runner.place_order.assert_not_awaited()
+    clock.advance(timedelta(seconds=1))
+    await engine.maybe_force_exit_all([runner])
+    runner.place_order.assert_awaited_once()
+    sent = runner.place_order.await_args.args[0]
+    assert (sent.tag, sent.quantity, sent.side, sent.symbol) == ("EOD_EXIT", 30, OrderSide.BUY, entry.symbol)
+    assert sent.origin_execution_mode == mode
+    with psycopg.connect(cluster) as conn:
+        c.service.save_position_records(conn)
+    c = boot()
+    fresh(c, held)
+    # Same contract, side and size as b2. This delayed b1 is not the pending exit.
+    c.state.set_orders(account, [OrderStatus("b1", entry.symbol, "BUY", "COMPLETE", "MARKET", "INTRADAY",
+                                             30, 30, 853.15, updated_at=clock.now_utc().isoformat(),
+                                             execution_mode=mode, virtual=virtual)])
+    assert (await c.router.recover_submission_outbox())["rehydrated"] == 1
+    assert [r.broker_order_id for r in c.outbox.list_active_submissions()] == ["b2"]
+    c.state.set_orders(account, [])
+    await eod(c).maybe_force_exit_all([runner])
+    runner.place_order.assert_awaited_once()
+    terminal = OrderStatus("b2", entry.symbol, "BUY", "COMPLETE", "MARKET", "INTRADAY", 30, 30,
+                           874.30, updated_at=clock.now_utc().isoformat(), execution_mode=mode, virtual=virtual)
+    for oid in ("b1", "b2", "b2"):
+        c.service.process_observed_order_status(account, replace(terminal, order_id=oid))
+    assert not c.outbox.list_active_submissions()
+    assert not c.ownership.get_owner(**scope, contract_key=key)
+    assert not c.state.get_positions(account)
+    assert not any(p.net_qty for p in c.service.list_position_records() if p.account_id == account)
+    assert boot().pnl.get_current_realized_pnl("t", account) == pytest.approx(762)
+    ledger = rows()
+    assert len(ledger) == 4
+    assert {r[0]: r[1] for r in ledger} == pytest.approx({"s1": 0, "b1": 661.5, "s2": 0, "b2": 100.5})
+    assert all(row[2:] == (owner, mode, virtual) for row in ledger)
+    with psycopg.connect(cluster) as conn:
+        ids = conn.execute("SELECT trade_id, hub_order_id FROM trades WHERE broker_account_id=%s",
+                           (account,)).fetchall()
+    assert all(hub == f"t:{account}:{oid}" for oid, hub in ids)
+
+
+@pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
+def test_phase4_manual_close_and_equivalent_virtual_cover(phase4_database, monkeypatch, mode):
+    """A manual broker fill cannot enter SHADOW. Replay equivalent virtual fills there."""
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from app.brokers.base import OrderPurpose, OrderSide
+    from app.data import trade_store_postgres
+    from app.data.state_store import StateStore
+    from app.orders.external_fill_reconciler import ExternalFillReconciler
+
+    dsn = phase4_database
+    monkeypatch.setenv("TRADE_MODE", mode)
+    monkeypatch.setenv("ORDER_TRADE_CSV_ENABLED", "false")
+    monkeypatch.setenv("TRADE_CSV_ENABLED", "false")
+    monkeypatch.setattr("app.data.postgres.get_control_plane_dsn", lambda *_: dsn)
+    monkeypatch.setattr("app.pnl.pnl_engine.insert_daily_pnl_snapshot", lambda _: None)
+    monkeypatch.setattr("app.orders.order_lifecycle.insert_trade_record", lambda *a, **kw: None)
+    account, owner = "manual-" + mode, "ema20_strategy"
+    scope = {"tenant_id": "t", "broker_account_id": account}
+    virtual = mode == "SHADOW"
+    entry = replace(request(), origin_execution_mode=mode)
+    key, _ = derive_contract_key(entry)
+    PostgresOrderSubmissionOutbox(dsn=dsn)
+
+    def restart():
+        table = "shadow_phase4_pnl" if virtual else "phase4_pnl"
+        pnl = PnLEngine(state_store=PostgresPnLStateStore(dsn=dsn, table_name=table))
+        markers = PostgresProcessedTradeStore(dsn=dsn)
+        owners = PositionOwnershipStore(backend=PostgresPositionOwnershipBackend(dsn=dsn))
+        lifecycle = OrderLifecycleService(state_store=StateStore(), pnl_engine=pnl, processed_store=markers,
+                                          position_ownership_store=owners)
+        with psycopg.connect(dsn) as conn:
+            lifecycle.load_position_records(conn)
+        return SimpleNamespace(owners=owners, lifecycle=lifecycle, pnl=pnl, markers=markers,
+                               external=ExternalFillReconciler(pnl, markers))
+
+    def fill(c, req, oid, qty, price):
+        c.lifecycle.register_submission(
+            **scope, strategy_id=owner, hub_order_id="hub-" + oid, order_req=req, contract_key=key,
+            ownership_strategy_id=owner, response=OrderResponse(
+                oid, "FILLED", "fixture", filled_quantity=qty, average_price=price,
+                execution_mode=mode, virtual=virtual,
+            ),
+        )
+
+    c = restart()
+    fill(c, entry, "initial", 30, 100)
+    assert c.owners.get_owner(**scope, contract_key=key) == owner
+    with psycopg.connect(dsn) as conn:
+        c.lifecycle.save_position_records(conn)
+
+    now = datetime.now(UTC)
+    partial = dict(order_id="manual1", symbol=entry.symbol, side="BUY", quantity=30, filled_quantity=10,
+                   average_price=90, status="CANCELLED", product_type="INTRADAY", updated_at=now)
+    final = dict(partial, order_id="manual2", quantity=20, filled_quantity=20, average_price=95,
+                 status="COMPLETE", updated_at=now + timedelta(seconds=1))
+    tape = [final, partial, partial]
+    if not virtual:
+        def fail(*args):
+            raise RuntimeError("failed before ledger commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(trade_store_postgres, "insert_confirmed_fill", fail)
+            assert c.external.reconcile_orders(**scope, orders=tape) == 0
+        assert not any(c.markers.is_processed(account, r["order_id"]) for r in tape)
+    c = restart()
+    assert c.owners.get_owner(**scope, contract_key=key) == owner
+    assert c.pnl.get_current_realized_pnl("t", account) == 0
+    assert c.external.reconcile_orders(**scope, orders=[partial]) == (0 if virtual else 1)
+    cover = replace(entry, purpose=OrderPurpose.EXIT, side=OrderSide.BUY)
+    if virtual:
+        assert not c.markers.is_processed(account, "manual1")
+        fill(c, replace(cover, quantity=10), "sim1", 10, 90)
+    snap = c.pnl.get_snapshot("t", account, owner)
+    assert [p.qty for p in snap.open_positions.values()] == [-20]
+    assert snap.realized_pnl == pytest.approx(100)
+    assert c.external.reconcile_orders(**scope, orders=tape) == (0 if virtual else 1)
+    if virtual:
+        fill(c, replace(cover, quantity=20), "sim2", 20, 95)
+    else:
+        # Ownership requires corroborated position snapshots after a broker-side close.
+        c.owners.reconcile_broker_positions(**scope, positions=[])
+        assert c.owners.get_owner(**scope, contract_key=key) == owner
+        c.owners.reconcile_broker_positions(**scope, positions=[])
+    c = restart()
+    assert c.external.reconcile_orders(**scope, orders=tape) == 0
+    assert not c.owners.get_owner(**scope, contract_key=key)
+    assert not c.pnl.get_snapshot("t", account, owner).open_positions
+    assert c.pnl.get_current_realized_pnl("t", account) == pytest.approx(200)
+    with psycopg.connect(dsn) as conn:
+        rows = conn.execute("SELECT trade_id, strategy_id, execution_mode, virtual, realized_pnl "
+                            "FROM trades WHERE broker_account_id=%s ORDER BY trade_id", (account,)).fetchall()
+    assert len(rows) == 3 and rows[0][:4] == ("initial", owner, mode, virtual)
+    for i, row in enumerate(rows[1:], 1):
+        expected = (f"sim{i}", owner, mode) if virtual else (f"manual{i}", "__external__", "EXTERNAL")
+        assert row == (*expected, virtual, 100)

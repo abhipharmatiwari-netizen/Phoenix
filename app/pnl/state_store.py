@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import nullcontext
+from copy import copy
 from datetime import date, datetime
 from typing import Any, Dict, Optional, Protocol
 
@@ -323,9 +325,20 @@ class PostgresPnLStateStore:
     def __init__(self, *, dsn: str, table_name: str = "pnl_snapshots") -> None:
         self._dsn = dsn
         self._table = _safe_identifier(table_name, "pnl_snapshots")
+        self._fill_connection = None
         self._ensure_schema()
 
+    def for_fill(self, conn, *, dsn: str) -> "PostgresPnLStateStore":
+        """Bind only this fill's snapshot operations to its marker transaction."""
+        if self._dsn != dsn:
+            raise RuntimeError("Fill marker and P&L databases differ")
+        bound = copy(self)
+        bound._fill_connection = conn
+        return bound
+
     def _conn(self):
+        if self._fill_connection is not None:
+            return nullcontext(self._fill_connection)
         return connect_with_retry(self._dsn, autocommit=True)
 
     def _ensure_schema(self) -> None:

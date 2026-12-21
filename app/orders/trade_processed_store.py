@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Protocol
 
 from app.config.settings import get_settings
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.postgres import connect_with_retry, get_control_plane_dsn
+from app.pnl.types import TradeEvent
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,7 @@ class PostgresProcessedTradeStore:
         symbol: str,
         side: str,
         processed_at: datetime,
+        connection=None,
     ) -> bool:
         sql = f"""
             INSERT INTO {self._table} (
@@ -165,10 +168,40 @@ class PostgresProcessedTradeStore:
             "side": str(side or ""),
             "processed_at": processed_at.astimezone(timezone.utc),
         }
-        with self._conn() as conn:
+        with (self._conn() if connection is None else nullcontext(connection)) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, payload)
                 return cur.fetchone() is not None
+
+    def claim_and_book(self, *, pnl, event: TradeEvent, broker_order_id: str,
+                       hub_order_id: str, execution_mode: str, ledger_hub_order_id: str | None = None,
+                       finalize=None) -> bool:
+        """Share the deployed PostgreSQL transaction across both fill sources."""
+        from app.data.trade_store_postgres import insert_confirmed_fill
+
+        side = "BUY" if event.qty > 0 else "SELL"
+
+        def claim(conn):
+            return self.claim_processed(
+                tenant_id=event.tenant_id, broker_account_id=event.broker_account_id,
+                strategy_id=event.strategy_id, broker_order_id=broker_order_id,
+                hub_order_id=hub_order_id, symbol=event.symbol, side=side,
+                processed_at=event.trade_time, connection=conn,
+            )
+
+        def ledger(conn, realized):
+            insert_confirmed_fill(conn, {
+                "trade_id": broker_order_id, "hub_order_id": ledger_hub_order_id or hub_order_id,
+                "tenant_id": event.tenant_id, "broker_account_id": event.broker_account_id,
+                "strategy_id": event.strategy_id, "symbol": event.symbol, "side": side,
+                "qty": abs(event.qty), "price": event.price, "trade_time": event.trade_time,
+                "fees": event.fees, "realized_pnl": realized, "execution_mode": execution_mode,
+                "virtual": execution_mode == "SHADOW",
+            })
+            if finalize is not None:
+                finalize(conn, self._dsn)
+
+        return pnl.book_postgres_fill(event, dsn=self._dsn, claim=claim, write_ledger=ledger)
 
 
 class FirestoreProcessedTradeStore:

@@ -25,26 +25,27 @@ and for each terminally-filled order:
      handles those.
   2. Skip if already claimed in ``trade_processed_markers`` (idempotency
      across runner restarts).
-  3. Otherwise: synthesize a ``TradeEvent`` with the broker's reported
-     executed price, feed it to ``pnl_engine.on_trade(...)``, persist
-     to ``trades``, and atomically claim ``trade_processed_markers``.
+  3. On PostgreSQL, commit the processed marker, P&L basis and trade
+     together. A cancellation needs explicit executed units and price.
 
-External fills are attributed to a sentinel strategy_id
-``__external__`` so they show up in their own ``pnl_snapshots`` row and
-don't pollute the strategy's own realized P&L attribution.
+The trade ledger identifies manual orders as ``__external__``. A closing
+fill reduces the unique matching account basis when its size and side
+allow it. Other fills use the external snapshot. SHADOW ignores this feed.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, List, Optional, Set
 
+from app.core.execution_mode import process_trade_mode
 from app.core.identifiers import BrokerAccountId, StrategyId, TenantId
 from app.data.trade_records import build_trade_record_from_fill, trade_record_to_bq_row
 from app.data.trade_store_postgres import insert_trade_postgres
-from app.orders.trade_processed_store import ProcessedTradeStore
+from app.orders.trade_processed_store import PostgresProcessedTradeStore, ProcessedTradeStore
 from app.pnl.pnl_engine import PnLEngine
 from app.pnl.types import TradeEvent
 
@@ -73,8 +74,9 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
 
 def _to_int(value: Any) -> int:
     try:
-        return int(float(value)) if value is not None else 0
-    except (TypeError, ValueError):
+        qty = float(value)
+        return int(qty) if qty.is_integer() else 0
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -112,11 +114,13 @@ class _OrderProbe:
 def _extract_probe(order: Any) -> Optional[_OrderProbe]:
     # Simulated fills belong to the virtual lifecycle even if its outbox
     # record has already expired. Never classify them as external fills.
-    if (_field(order, "virtual") is True
-            or str(_field(order, "execution_mode") or "").strip().upper() == "SHADOW"):
+    virtual = _field(order, "virtual")
+    if ((virtual is not None and virtual is not False)
+            or str(_field(order, "execution_mode") or "").strip().upper() not in {"", "LIVE", "EXTERNAL"}):
         return None
     raw_status = str(_field(order, "status") or "").strip().upper()
-    if raw_status not in _TERMINAL_FILLED_STATUSES:
+    cancelled = raw_status in {"CANCELED", "CANCELLED", "EXPIRED"}
+    if not cancelled and raw_status not in _TERMINAL_FILLED_STATUSES:
         return None
     broker_order_id = (
         str(_field(order, "order_id") or _field(order, "broker_order_id") or "").strip()
@@ -137,17 +141,18 @@ def _extract_probe(order: Any) -> Optional[_OrderProbe]:
     raw_filled = _field(order, "filled_quantity")
     if raw_filled is None:
         raw_filled = _field(order, "filled_qty")
-    if raw_filled is None:
+    if raw_filled is None and not cancelled:
         raw_filled = _field(order, "quantity")
     filled_qty = _to_int(raw_filled)
     if filled_qty <= 0:
         return None
-    price = _to_float(
-        _field(order, "average_price")
-        or _field(order, "avg_price")
-        or _field(order, "price")
-    )
-    if price is None or price <= 0:
+    average = _field(order, "average_price")
+    if average is None:
+        average = _field(order, "avg_price")
+    if average is None and not cancelled:
+        average = _field(order, "price")
+    price = _to_float(average)
+    if price is None or not math.isfinite(price) or price <= 0:
         return None
     return _OrderProbe(
         broker_order_id=broker_order_id,
@@ -177,8 +182,8 @@ def _phoenix_placed_order_ids(
             from app.data.postgres import get_control_plane_dsn
             dsn = get_control_plane_dsn()
         except Exception as exc:
-            logger.debug("ExternalFillReconciler: cannot resolve DSN: %s", exc)
-            return set()
+            logger.warning("External fills deferred, outbox configuration unavailable (%s)", type(exc).__name__)
+            return set(broker_order_ids)
     try:
         from app.data.postgres import connect_with_retry
         with connect_with_retry(dsn) as conn:
@@ -190,7 +195,7 @@ def _phoenix_placed_order_ids(
                 )
                 return {str(row[0]) for row in cur.fetchall() if row and row[0]}
     except Exception as exc:
-        logger.debug("ExternalFillReconciler: outbox lookup failed: %s", exc)
+        logger.warning("External fills deferred, outbox lookup unavailable (%s)", type(exc).__name__)
         # Fail-closed: treat all as Phoenix-placed when we can't tell, so
         # we never risk double-booking when the DB is unavailable.
         return set(broker_order_ids)
@@ -212,6 +217,8 @@ class ExternalFillReconciler:
     ) -> int:
         """Ingest any external fills found in ``orders``. Returns the count
         of newly-ingested external fills (0 in the steady state)."""
+        if process_trade_mode() == "SHADOW":
+            return 0
         probes: List[_OrderProbe] = []
         for order in orders or []:
             probe = _extract_probe(order)
@@ -228,6 +235,29 @@ class ExternalFillReconciler:
         ingested = 0
         for probe in sorted(probes, key=lambda fill: fill.trade_time):
             if probe.broker_order_id in phoenix_ids:
+                continue
+            event = TradeEvent(
+                tenant_id=tenant_id, broker_account_id=broker_account_id,
+                strategy_id=EXTERNAL_FILL_STRATEGY_ID, symbol=probe.symbol,
+                qty=probe.filled_qty if probe.side == "BUY" else -probe.filled_qty,
+                price=probe.price, trade_time=probe.trade_time, fees=0.0,
+                product_type=probe.product_type, match_account_position=True,
+            )
+            if (isinstance(self.processed_store, PostgresProcessedTradeStore)
+                    and isinstance(self.pnl_engine, PnLEngine) and self.pnl_engine.uses_postgres):
+                try:
+                    claimed = self.processed_store.claim_and_book(
+                        pnl=self.pnl_engine, event=event, broker_order_id=probe.broker_order_id,
+                        hub_order_id=probe.broker_order_id, execution_mode="EXTERNAL",
+                    )
+                except Exception as exc:
+                    # Keep the tape ordered. Do not apply a close ahead of a failed opening.
+                    logger.error("External fill transaction deferred (%s)", type(exc).__name__)
+                    break
+                if claimed:
+                    ingested += 1
+                    logger.warning("external_fill_ingested symbol=%s side=%s qty=%s",
+                                   probe.symbol, probe.side, probe.filled_qty)
                 continue
             try:
                 claimed = self.processed_store.claim_processed(
@@ -249,22 +279,8 @@ class ExternalFillReconciler:
             if not claimed:
                 continue  # already booked elsewhere
 
-            signed_qty = probe.filled_qty if probe.side == "BUY" else -probe.filled_qty
             try:
-                realized_pnl = self.pnl_engine.on_trade(
-                    TradeEvent(
-                        tenant_id=tenant_id,
-                        broker_account_id=broker_account_id,
-                        strategy_id=EXTERNAL_FILL_STRATEGY_ID,
-                        symbol=probe.symbol,
-                        qty=signed_qty,
-                        price=probe.price or 0.0,
-                        trade_time=probe.trade_time,
-                        fees=0.0,
-                        product_type=probe.product_type,
-                        match_account_position=True,
-                    )
-                )
+                realized_pnl = self.pnl_engine.on_trade(event)
             except Exception:
                 logger.exception(
                     "ExternalFillReconciler: on_trade failed for %s",

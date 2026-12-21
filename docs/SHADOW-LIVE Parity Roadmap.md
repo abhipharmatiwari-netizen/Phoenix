@@ -1,6 +1,6 @@
 # Phoenix SHADOW and LIVE implementation roadmap
 
-[Issue #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · Implementation in progress · 20 December 2026
+[Issue #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · Implementation in progress · 21 December 2026
 
 Track completed work, remaining checks and evidence in the [phase checklist](<SHADOW-LIVE Parity Checklist.md>).
 
@@ -317,6 +317,21 @@ $env:PYTHON_DOTENV_DISABLED = '1'
 .\.venv\Scripts\python.exe -I -B tests/integration/test_mode_checkpoint_postgres.py
 .\.venv\Scripts\python.exe -I -B scripts/smoke/shadow_restart.py
 ```
+
+## Phase 4 lifecycle verification on 21 December 2026
+
+The [PostgreSQL scenarios](../tests/integration/test_mode_checkpoint_postgres.py) use a temporary database and scripted broker reports in each mode. No exchange orders are sent. The [EMA20 tests](../tests/strategies/test_ema20_strategy.py) exercise stop loss, trailing, giveback and scheduled square-off after a label change under both mode settings (#403).
+
+| Replay | Expected outcome in each mode |
+| --- | --- |
+| #405 first short of 30 at ₹875.20, cover at ₹853.15 | The original strategy realizes ₹661.50. A stale open order prevents flat recovery until a clean poll arrives. |
+| Same contract sold again at ₹877.65, end-of-day cover at ₹874.30 | A distinct position opens. At 15:20 IST one cover is sent. A restart while it is pending, a delayed first cover and a duplicate second report leave four ledger rows, ₹762 realized before fees and no owner or open quantity. |
+| Partial manual close and final close | A 30-unit short at ₹100 falls to 20 units after a cancelled order executes 10 at ₹90. The last 20 close at ₹95. Realized P&L totals ₹200. Scripted LIVE uses external orders. SHADOW rejects those reports and processes equivalent virtual covers. |
+| Write interrupted before the ledger insert or after the outbox update | The PostgreSQL transaction rolls back. The acknowledged response remains recoverable. Restart books it once without resubmitting, even if an older open report arrives. |
+
+The PostgreSQL path commits the processed marker, P&L snapshot and trade together. A routed submission also completes its matching outbox row in that transaction. Acknowledged order IDs cannot be replaced by another order with the same symbol, side and quantity. Position projections and ownership still reconcile separately against fresh account evidence. A manual execution keeps the `__external__` ledger attribution and can reduce a unique, compatible opening basis. An unavailable ownership lookup defers the import.
+
+Run the PostgreSQL and Docker commands above from the repository root. To repeat just the four Phase 4 database cases, set `$env:PYTEST_ADDOPTS = '-k phase4'` before the PostgreSQL command and remove that temporary setting afterwards. The checks cover the tested restart boundaries. Market sessions, real broker latency, rollback and promotion remain in Phase 8.
 
 ## Delivery sequence
 
