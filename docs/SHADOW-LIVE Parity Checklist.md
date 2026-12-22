@@ -6,7 +6,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 
 ## Progress on 22 December 2026
 
-**51 of 58 boxes checked.** The seven open boxes include two phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**52 of 58 boxes checked.** The six open boxes include two phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
@@ -18,7 +18,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 | 5 · Execution model | 4/4 | Replayed price eligibility, size, margin and timing across restarts. Market observation continues in Phase 8. |
 | 6 · Comparison | 5/5 | Paired CI gate passed with 48 historical fills. Market verification continues in Phase 8. |
 | 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
-| 8 · Release | 2/7 | Staging, older outbox evidence, rollback and market observation |
+| 8 · Release | 3/7 | Staging, rollback and market observation |
 
 ## Phase 0 · Baseline
 
@@ -121,7 +121,8 @@ A checked box records a verified result within the stated scope. Leave partial w
   - [21–22 December review](observations/SHADOW-2026-12-22-issue-review.md) covers paired PostgreSQL replays, missing marks, drawdown, re-entry and restart. The recorded ledger is preserved.
 - [ ] Verify Docker, OCI, nginx, FastAPI, PostgreSQL, environment variables, migrations and deployment gates in isolated staging.
   - The [offline Docker test](../scripts/smoke/shadow_restart.py) exercises FastAPI startup, PostgreSQL migrations and SHADOW recovery across two immediate restarts. It uses local images with checkout sources. Production Compose wiring, nginx, OCI, mode changes under load and rollback remain open.
-- [ ] Reconcile older active outbox rows against original account, order history and mode. Preserve evidence and keep ambiguous rows on hold.
+- [x] Reconcile older active outbox rows against original account, order history and mode. Preserve evidence and keep ambiguous rows on hold.
+  - The 22 December read-only PostgreSQL inventory found all 145 outbox rows terminal across the database. There were no active or unclassified rows to reconcile. No row was changed or resubmitted.
 - [ ] Rehearse rollback to the last verified build. Halt promotion on unexplained differences and preserve risk stops and real-position protection.
 - [ ] Obtain authorization for SHADOW deployment, then observe an estimated 5–10 trading sessions. Record discrepancies and review readiness.
 - [ ] **Phase gate** — Review all preceding gates, transitions and observation evidence before closing #406. Obtain separate approval before any LIVE deployment.
@@ -132,7 +133,7 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 | Date | Scope | Evidence |
 | --- | --- | --- |
-| 22 Dec 2026 | Open issues and historical validation | [68 virtual fills, 1,086 closes and 28 trailing decisions](observations/SHADOW-2026-12-22-issue-review.md) matched across both offline modes. The local suite passed 3,256 tests with 23 skips. The separate PostgreSQL run passed all 19 tests. |
+| 22 Dec 2026 | Open issues and historical validation | [68 virtual fills, 1,086 closes and 28 trailing decisions](observations/SHADOW-2026-12-22-issue-review.md) matched across both offline modes. The final local run including historical checks passed 3,263 tests with 23 skips. The separate PostgreSQL run passed all 19 tests. |
 | 22 Dec 2026 | Corrective backlog and Phase 6 | 180 paired and supporting checks passed within 3,241 local passes and 23 skips. All 19 isolated PostgreSQL tests passed separately. Three Docker boots verified 31 migrations, readiness and virtual fills. See the [replay evidence](observations/SHADOW-2026-12-22-replay.md). |
 | 21 Dec 2026 | Phase 5 | The controlled 60-unit replay repeated the same IDs, quantities, prices, fees and times. A 150 ms wait increased the average buy from ₹101 to ₹101.50. The same stream with only a ₹2 order fee still averaged ₹101. |
 | 21 Dec 2026 | Phase 4 lifecycle | All four paired PostgreSQL cases passed. A ledger failure and a failure after the outbox update both rolled back. Recovery sent no replacement order. Each mode booked four #405 trades, realized ₹762 and sent one end-of-day cover. The manual and equivalent virtual closes each realized ₹200. |

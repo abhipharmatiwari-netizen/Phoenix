@@ -384,6 +384,15 @@ def daily_levels_coverage() -> dict[str, int] | None:
     return cache.coverage() if cache is not None else None
 
 
+def _initialize_daily_levels(order_client: AngelOrderClient) -> DailyLevelsCache:
+    # Reference candles use the configured universe saved before subscription
+    # filtering. Fetching them does not subscribe to or enable an instrument.
+    cache = DailyLevelsCache(order_client)
+    _daily_levels_state["cache"] = cache
+    refresh_daily_levels_cache()
+    return cache
+
+
 # Refresh the daily levels cache on demand.
 def refresh_daily_levels_cache() -> bool:
     cache = _daily_levels_state.get("cache")
@@ -2587,12 +2596,7 @@ def stream_multi_instruments(
         client_public_ip=tokens.get("client_public_ip"),
         mac_address=tokens.get("mac_address"),
     )
-    daily_levels_cache = DailyLevelsCache(order_client)
-    _daily_levels_state["cache"] = daily_levels_cache
-    try:
-        daily_levels_cache.refresh_for_instruments(instruments)
-    except Exception as exc:
-        logger.warning("Daily levels refresh failed type=%s", type(exc).__name__)
+    daily_levels_cache = _initialize_daily_levels(order_client)
     feed_warn_seconds = int(
         os.getenv(
             "FEED_STALE_WARN_SECONDS",
