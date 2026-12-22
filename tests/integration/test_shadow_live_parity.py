@@ -870,3 +870,19 @@ def test_invalid_or_older_delivery_cannot_replace_a_verified_mark(quotes, monkey
     assert not stream._publish_market_tick(label=LABEL, meta=META, ltp=12,
                                            quote_time=now - timedelta(seconds=2), now=now, metrics=metrics)
     assert quotes.get_fresh_contract_price(symbol=SYMBOL, as_of=now) == (100, LABEL)
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
+@pytest.mark.parametrize("second", [(946.0, "fresh"), (None, "future_quote")])
+def test_future_mark_rechecked_once_without_accepting_clock_skew(monkeypatch, mode, second):
+    runner, store = _runner(mode)
+    lookup = Mock(side_effect=[(None, "future_quote"), second])
+    monkeypatch.setattr("app.hub.account_runner.dashboard_bus.get_fresh_contract_price", lookup)
+    runner._sync_pnl_from_positions(store.get_positions("test"))
+    assert lookup.call_count == 2
+    assert lookup.call_args_list[1].kwargs["as_of"] >= lookup.call_args_list[0].kwargs["as_of"]
+    total = runner._pnl_engine.get_current_total_pnl("test", "test")
+    if second[0] is None:
+        assert total is None
+    else:
+        assert total == pytest.approx((967.55 - second[0]) * 30)

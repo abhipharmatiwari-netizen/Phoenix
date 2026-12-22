@@ -118,6 +118,8 @@ def test_refresh_only_missing_index_and_retain_success(monkeypatch):
     level = mod.DailyLevels(date(2026, 12, 16), 4, 1, 3, 2)
 
     def fetch(**kwargs):
+        assert cache.coverage()["required"] == 2
+        assert cache.coverage()["missing"] >= 1
         attempts.append(kwargs["token"])
         return None if len(attempts) == 1 else level
 
@@ -160,3 +162,40 @@ def test_retry_only_throttle_and_ignore_incomplete_daily_candle(monkeypatch, cod
         assert result.trading_date == date(2026, 6, 3)
     else:
         assert result is None
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), 503, 200])
+def test_daily_transient_failure_then_success(monkeypatch, error):
+    mod = importlib.import_module(MODULE_PATH)
+    attempts = []
+
+    def connection():
+        attempts.append(True)
+        if len(attempts) == 1 and isinstance(error, TimeoutError):
+            raise error
+        fail = len(attempts) == 1
+        payload = {"status": not fail, "data": [["2026-06-03", 2, 3, 1, 2]]}
+        return types.SimpleNamespace(
+            request=lambda *args, **kwargs: None, close=lambda: None,
+            getresponse=lambda: types.SimpleNamespace(
+                status=error if fail else 200, read=lambda: json.dumps(payload).encode(),
+            ),
+        )
+    monkeypatch.setattr(mod.rate_limiter, "acquire", lambda _: None)
+    monkeypatch.setattr(mod, "_make_angel_connection", connection)
+    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=lambda: {}))
+    result = cache._fetch_last_daily_candle(
+        exch_seg="NSE", token="1", from_date=date(2026, 6, 1), to_date=date(2026, 6, 4),
+    )
+    assert result.trading_date == date(2026, 6, 3) and len(attempts) == 2
+
+
+def test_daily_levels_are_unavailable_after_ist_midnight(monkeypatch):
+    mod = importlib.import_module(MODULE_PATH)
+    now = datetime(2026, 12, 22, 18, 29, tzinfo=timezone.utc)
+    cache = mod.DailyLevelsCache(None, clock=types.SimpleNamespace(now_utc=lambda: now))
+    monkeypatch.setattr(cache, "_fetch_last_daily_candle", lambda **kw: mod.DailyLevels(date(2026, 12, 21), 4, 1, 3, 2))
+    assert cache.refresh_for_instruments([dict(label="NIFTY_IDX", token=1, exchange="NSE")])
+    assert cache.coverage()["missing"] == 0
+    now = now.replace(minute=30)
+    assert cache.coverage()["missing"] == 1 and cache.get_for_label("NIFTY_IDX") is None

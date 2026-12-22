@@ -2184,6 +2184,16 @@ async def readyz() -> JSONResponse:
             )
             return JSONResponse(status_code=503, content=payload)
 
+    # The cache itself is optional when the stream is disabled. Never publish
+    # symbols, broker errors or credentials on public readiness endpoints.
+    from app.runners.multi_instrument_stream import daily_levels_coverage
+    coverage = daily_levels_coverage()
+    if coverage and coverage["required"]:
+        payload["daily_levels"] = coverage
+        if coverage["missing"]:
+            payload.update(ready=False, reason="daily_reference_levels_incomplete")
+            return JSONResponse(status_code=503, content=payload)
+
     # Postgres transport security state is surfaced in the authenticated release-evidence
     # endpoint (/admin/release-evidence) only — not in the public /readyz response.
 

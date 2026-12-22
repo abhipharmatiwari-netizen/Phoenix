@@ -2769,3 +2769,20 @@ def test_readyz_does_not_503_on_divergence_when_fails_ready_disabled(monkeypatch
     # Divergence signal is still surfaced (operator visibility) — only the
     # readiness gate itself is suppressed.
     assert payload.get("kill_switch_divergence") is True
+
+
+def test_readyz_holds_until_missing_daily_levels_recovered(monkeypatch):
+    runtime = DummyAppRuntime()
+    runtime.ready = True
+    monkeypatch.setattr(server, "get_app_runtime", lambda: runtime)
+    monkeypatch.setattr(server, "get_settings", lambda: SimpleNamespace(enable_multi_hub=False, log_level="INFO"))
+    coverage = {"required": 5, "available": 4, "missing": 1}
+    monkeypatch.setattr("app.runners.multi_instrument_stream.daily_levels_coverage", lambda: coverage)
+    with TestClient(server.app) as client:
+        response = client.get("/readyz")
+        assert response.status_code == 503
+        assert response.json()["reason"] == "daily_reference_levels_incomplete"
+        assert response.json()["daily_levels"] == coverage
+        assert client.get("/readyz-public").status_code == 503
+        coverage.update(available=5, missing=0)
+        assert client.get("/readyz").status_code == 200

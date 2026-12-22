@@ -683,11 +683,14 @@ class AccountRunner:
                 recovered = int((result or {}).get("recovered", 0))
             except Exception:
                 recovered = 0
-            if recovered > 0:
+            confirmed = int((result or {}).get("confirmed_exits", 0))
+            if confirmed:
+                logger.info("position.exit_flat_confirmed count=%d", confirmed)
+            if recovered > confirmed:
                 logger.warning(
                     "AccountRunner broker-flat position-authority auto-recovery "
                     "cleared %d record(s) for %s",
-                    recovered,
+                    recovered - confirmed,
                     self.broker_account_id,
                 )
         except Exception as exc:
@@ -716,6 +719,11 @@ class AccountRunner:
             symbol = str(getattr(pos, "symbol", "") or "").strip()
             avg_price = float(getattr(pos, "avg_price", 0.0) or 0.0)
             mark, source = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=as_of)
+            if mark is None and source == "future_quote":
+                # A tick can land between the batch timestamp and this lookup.
+                # Re-read once against the current clock, never extend the age limit.
+                as_of = datetime.now(timezone.utc)
+                mark, source = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=as_of)
             if mark is None:
                 unavailable_marks += 1
                 logger.warning(

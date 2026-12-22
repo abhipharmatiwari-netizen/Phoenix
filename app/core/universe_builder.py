@@ -5,6 +5,7 @@
 import http.client
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -19,6 +20,7 @@ from .instruments_resolver import (
     find_index_underlying,
     pick_index_options_strikes,
 )
+from .quote_freshness import threshold_for_class
 from .rate_limiter import rate_limiter
 from .strategy_config_loader import load_universe_from_yaml
 
@@ -210,14 +212,6 @@ def _build_secure_headers(jwt_token: str, api_key: str) -> Dict[str, str]:
     }
 
 
-# Trim log text to a compact snippet.
-def _truncate_log(text: str, limit: int = 512) -> str:
-    compact = " ".join(text.strip().split())
-    if len(compact) <= limit:
-        return compact
-    return f"{compact[:limit]}...(truncated)"
-
-
 # Fetch the last traded price for a token from Angel API.
 def get_ltp_for_tokens(
     jwt_token: str,
@@ -246,7 +240,19 @@ def get_ltp_for_tokens(
     )
     last_error: Exception | None = None
 
+    # A REST batch is only used for contract selection. It must never
+    # become a substitute for a fresh execution tick.
+    started = time.monotonic()
+    budget = min(threshold_for_class(kind) for kind in ("OPTION", "FUTURE", "EQUITY"))
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("Invalid quote freshness budget")
+    deadline = started + budget
     for attempt in range(1, UNIVERSE_QUOTE_MAX_ATTEMPTS + 1):
+        rate_limiter.acquire("quote")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Universe quote freshness budget exhausted")
+        timeout = min(remaining, UNIVERSE_QUOTE_TIMEOUT_SECONDS)
         proxy = (
             os.environ.get("ANGEL_HTTPS_PROXY")
             or os.environ.get("HTTPS_PROXY")
@@ -256,16 +262,15 @@ def get_ltp_for_tokens(
             from urllib.parse import urlparse
             p = urlparse(proxy)
             conn = http.client.HTTPSConnection(
-                p.hostname, p.port or 8080, timeout=UNIVERSE_QUOTE_TIMEOUT_SECONDS
+                p.hostname, p.port or 8080, timeout=timeout
             )
             conn.set_tunnel("apiconnect.angelone.in", 443)
         else:
             conn = http.client.HTTPSConnection(
                 "apiconnect.angelone.in",
-                timeout=UNIVERSE_QUOTE_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         try:
-            rate_limiter.acquire("quote")
             conn.request(
                 "POST",
                 "/rest/secure/angelbroking/market/v1/quote/",
@@ -275,19 +280,26 @@ def get_ltp_for_tokens(
 
             res = conn.getresponse()
             text = res.read().decode("utf-8", errors="replace")
-            logger.debug("Quote raw response: %s", _truncate_log(text))
+            if res.status == 401 or (res.status == 403 and "exceeding access rate" not in text.lower()):
+                raise PermissionError("Unauthorized quote request")
 
-            if res.status >= 500:
-                raise RuntimeError(
-                    f"Quote request failed with status={res.status} body_head={_truncate_log(text, 256)}"
-                )
+            if res.status != 200:
+                raise RuntimeError(f"Quote request failed with status={res.status}")
 
             data = json.loads(text)
+            if not isinstance(data, dict):
+                raise RuntimeError("Invalid quote response")
             if not data.get("status"):
-                raise RuntimeError(f"Quote failed: {_truncate_log(text, 256)}")
+                if data.get("errorcode") == "AG8001" or any(
+                    term in str(data.get("message") or "").lower()
+                    for term in ("unauthorized", "invalid token", "token expired")
+                ):
+                    raise PermissionError("Unauthorized quote request")
+                raise RuntimeError("Provider returned unsuccessful quote status")
 
-            fetched = data.get("data", {}).get("fetched") or []
-            if not fetched:
+            response = data.get("data")
+            fetched = response.get("fetched") if isinstance(response, dict) else None
+            if not isinstance(fetched, list) or not fetched:
                 raise RuntimeError("No LTP fetched")
 
             ltps: dict[tuple[str, str], float] = {}
@@ -295,7 +307,7 @@ def get_ltp_for_tokens(
                 if not isinstance(item, dict):
                     continue
                 ltp = _safe_float(item.get("ltp"), default=-1.0, minimum=-1.0)
-                if ltp <= 0:
+                if not math.isfinite(ltp) or ltp <= 0:
                     continue
                 token_val = str(
                     item.get("symbolToken")
@@ -315,6 +327,8 @@ def get_ltp_for_tokens(
                     ltps[(item_exchange, token_val)] = float(ltp)
                     continue
 
+                if item_exchange:
+                    continue
                 exchanges = token_to_exchanges.get(token_val, set())
                 if len(exchanges) == 1:
                     ex = next(iter(exchanges))
@@ -326,7 +340,15 @@ def get_ltp_for_tokens(
 
             for (exchange, token), ltp in ltps.items():
                 logger.debug("LTP: %s:%s = %.3f", exchange, token, ltp)
+            finished = time.monotonic()
+            if finished >= deadline:
+                raise TimeoutError("Universe quote response expired")
+            if attempt > 1:
+                logger.info("universe.quote_recovered attempts=%d elapsed_ms=%d pairs=%d",
+                            attempt, round((finished - started) * 1000), len(ltps))
             return ltps
+        except PermissionError:
+            raise
         except (
             TimeoutError,
             OSError,
@@ -346,13 +368,15 @@ def get_ltp_for_tokens(
                 UNIVERSE_QUOTE_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
             )
             backoff *= 1.0 + random.uniform(0.0, 0.2)
+            if time.monotonic() + backoff >= deadline:
+                raise TimeoutError("Universe quote freshness budget exhausted") from exc
             logger.warning(
                 "Quote fetch failed for [%s] pairs=%d (attempt %d/%d): %s; retrying in %.2fs",
                 request_summary,
                 len(requested_pairs),
                 attempt,
                 UNIVERSE_QUOTE_MAX_ATTEMPTS,
-                exc,
+                "timed out" if isinstance(exc, TimeoutError) else type(exc).__name__,
                 backoff,
             )
             time.sleep(backoff)
