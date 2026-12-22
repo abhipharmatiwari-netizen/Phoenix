@@ -119,6 +119,10 @@ The [offline replay](../scripts/replay/replay_parity_session.py) runs twice in f
 
 Two independent exports yielded the same 6,882 events. The old lookup reproduced all 519 zero readings. For 61 readings a same-day 30-second label close within the 120-second test limit gave a different valuation. The remaining 458 had insufficient coverage. Bar closes are proxies, and names alone cannot prove the full historical token mapping. The four retained entry risk checks on 15–16 December logged zero unrealized P&L. The logs do not preserve every tick, strategy input, runtime override, intermediate risk decision or upstream timestamp. These results cannot establish how often a historical exit should have fired.
 
+## Phase 6 comparison on 22 December 2026
+
+The [incident replay and corrective backlog](observations/SHADOW-2026-12-22-replay.md) cover the complete retained SHADOW ledger and account protection in both modes. The [comparison gate](../.github/workflows/ci.yml) checks the replay alongside paired EMA20, order lifecycle, risk and virtual execution tests. Price evidence consists of observed fills, selected contract bars and recorded peak and breach values. Production decision tests remain separate from retrospective strategy sensitivity comparisons.
+
 ## Quote timing and position snapshots
 
 The [SmartAPI WebSocket 2.0 specification](https://smartapi.angelbroking.com/docs/WebSocket2) identifies the exchange feed timestamp in milliseconds. Phoenix uses this field for mark age. A separate last-trade timestamp can describe an older trade. A local clock offset affects the upstream estimate.

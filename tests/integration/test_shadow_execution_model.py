@@ -34,7 +34,7 @@ def market(monkeypatch, tmp_path):
     monkeypatch.setattr("app.config.runtime_config.get_runtime_settings", lambda **kw: config)
     for name, value in {
         "SHADOW_PARTIAL_FILL_PROB": "0", "SHADOW_INITIAL_BALANCE": "1000000",
-        "SHADOW_FEE_PER_ORDER": "0", "SHADOW_FEE_PER_UNIT": "0",
+        "SHADOW_FEE_PER_ORDER": "0", "SHADOW_FEE_PER_UNIT": "0", "SHADOW_TURNOVER_FEE_BPS": "0",
         "SHADOW_IMPACT_TICKS_PER_LOT": "1", "SHADOW_FALLBACK_SPREAD_TICKS": "0",
         "SHADOW_FALLBACK_DEPTH_UNITS": "0",
     }.items():
@@ -166,6 +166,32 @@ async def test_fee_and_margin_boundaries_partial_cancel_reduce_and_release(marke
     assert (await client.place_order(replace(COVER, quantity=30))).status == "FILLED"
     final = await market.client().get_balance()
     assert final.utilized == 0 and final.available == final.total == 400298
+
+
+@pytest.mark.asyncio
+async def test_turnover_cost_uses_each_execution_price_and_survives_restart(market, monkeypatch):
+    monkeypatch.setenv("SHADOW_TURNOVER_FEE_BPS", "10")
+    monkeypatch.setenv("SHADOW_PARTIAL_FILL_PROB", "1")
+    monkeypatch.setenv("SHADOW_PARTIAL_FILL_DELAY_MS", "1000")
+    market.tick(100)
+    client = market.client()
+    first = await client.place_order(ENTRY)
+    assert first.filled_quantity == 30 and first.details["fees"] == pytest.approx(3)
+    assert client.shadow_summary()["reserved_margin"] == pytest.approx(200003)
+    monkeypatch.setenv("SHADOW_TURNOVER_FEE_BPS", "0")
+    client = market.client()
+    market.clock.advance(timedelta(milliseconds=1100))
+    market.tick(90)
+    order, = await client.get_orders()
+    assert order.filled_quantity == 60 and order.fees == pytest.approx(5.70)
+    assert client.shadow_summary()["reserved_margin"] == 0
+
+
+@pytest.mark.parametrize("value", ["nan", "-1", "inf", "10001"])
+def test_invalid_turnover_cost_stops_adapter(market, monkeypatch, value):
+    monkeypatch.setenv("SHADOW_TURNOVER_FEE_BPS", value)
+    with pytest.raises(ValueError, match="SHADOW_TURNOVER"):
+        market.client()
 
 
 @pytest.mark.asyncio

@@ -576,7 +576,7 @@ def phase4_database():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["SHADOW", "LIVE"])
-async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypatch, mode):
+async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypatch, mode, caplog):
     """Replay #405 plus an EOD retry using real database stores and no broker."""
     from dataclasses import replace
     from datetime import timedelta
@@ -753,7 +753,10 @@ async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypa
     assert not c.ownership.get_owner(**scope, contract_key=key)
     assert not c.state.get_positions(account)
     assert not any(p.net_qty for p in c.service.list_position_records() if p.account_id == account)
-    assert boot().pnl.get_current_realized_pnl("t", account) == pytest.approx(762)
+    restored = boot().pnl
+    assert restored.get_current_realized_pnl("t", account) == pytest.approx(762)
+    assert restored.get_control_total_pnl("t", account) == pytest.approx(762)
+    assert "no tracked open position" not in caplog.text
     ledger = rows()
     assert len(ledger) == 4
     assert {r[0]: r[1] for r in ledger} == pytest.approx({"s1": 0, "b1": 661.5, "s2": 0, "b2": 100.5})

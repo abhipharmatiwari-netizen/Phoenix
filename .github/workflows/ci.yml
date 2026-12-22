@@ -69,6 +69,15 @@ jobs:
         env:
           PGPASSWORD: phoenix
 
+      - name: Phase 6 SHADOW and LIVE comparison with isolated order transports
+        run: |
+          python -m pytest -q --tb=short \
+            tests/integration/test_dec22_session.py \
+            tests/integration/test_ema20_mode_replay.py \
+            tests/integration/test_order_lifecycle_parity.py \
+            tests/integration/test_shadow_live_parity.py \
+            tests/integration/test_shadow_execution_model.py
+
       - name: Run unit + integration tests
         run: |
           pytest tests/ \

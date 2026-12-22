@@ -534,9 +534,11 @@ class RiskDecision:
 @dataclass(frozen=True)
 class _AuthoritativeAccountPnL:
     realized_pnl: float
-    unrealized_pnl: float
-    total_pnl: float
+    unrealized_pnl: Optional[float]
+    total_pnl: Optional[float]
     source: str
+    # The verified intraday owner, contract and signed broker units.
+    exit_legs: tuple[tuple[str, str, int], ...] = ()
 
 
 # Manage risk checks, order submission, and position state.
@@ -657,6 +659,7 @@ class RiskManager:
             1.0,
             float(os.getenv("RISK_STATE_PERSIST_MIN_INTERVAL_SECONDS", "5.0")),
         )
+        self._pending_hub_loss_exit = False
         self._last_account_loss_eval_mono = 0.0
         self._last_state_persist_mono = 0.0
         self._maybe_migrate_legacy_state()
@@ -2452,12 +2455,8 @@ class RiskManager:
     def _assert_direct_submit_allowed(
         self, *, trade_mode: str, exit_source: str, label: str
     ) -> None:
-        """Block direct broker submit fallback in hub-authoritative LIVE.
-
-        Raises P0RuleViolation if the operating mode is HUB_AUTHORITATIVE
-        and trade_mode is LIVE, since only the hub should place orders.
-        """
-        if str(trade_mode or "").upper() != "LIVE":
+        """Only the Hub can submit an exit in either routed mode."""
+        if str(trade_mode or "").upper() not in {"LIVE", "SHADOW"}:
             return
         if not self._operating_mode:
             return
@@ -2486,7 +2485,7 @@ class RiskManager:
         submitter = self._hub_exit_submitter
         if submitter is None:
             return False
-        if str(trade_mode or "").upper() != "LIVE":
+        if str(trade_mode or "").upper() not in {"LIVE", "SHADOW"}:
             return False
         if quantity <= 0:
             return False
@@ -2673,6 +2672,7 @@ class RiskManager:
         # New day: reset daily counters and kill switch
         with self._state_lock:
             self._forced_exit_suppression_until.clear()
+        self._pending_hub_loss_exit = False
         self.kill_switch_date = now_date
         self.realized_pnl = 0.0
         self.max_equity = 0.0
@@ -3046,10 +3046,11 @@ class RiskManager:
         return True
 
     def _load_hub_authoritative_flat_account_pnl(
-        self,
+        self, now: Optional[datetime] = None,
     ) -> Optional[_AuthoritativeAccountPnL]:
-        """Use hub PnL only when LIVE hub mode and broker positions are flat."""
-        if str(self.current_trade_mode or "").strip().upper() != "LIVE":
+        """Read the mode-scoped ledger, including realized gains while other legs remain open."""
+        mode = str(self.current_trade_mode or "").strip().upper()
+        if mode not in {"LIVE", "SHADOW"}:
             return None
         if str(self._operating_mode or "").strip().upper() not in {
             "HUB",
@@ -3058,9 +3059,6 @@ class RiskManager:
             return None
         if not self.tenant_id or not self.broker_account_id:
             return None
-        with self._state_lock:
-            if self.open_positions:
-                return None
         try:
             from app.hub.runtime import get_hub_runtime
 
@@ -3071,6 +3069,8 @@ class RiskManager:
         except Exception:
             return None
 
+        if getattr(runtime, "pnl_execution_mode", None) != mode:
+            return None
         state_store = getattr(runtime, "state_store", None)
         get_positions = getattr(state_store, "get_positions", None)
         if not callable(get_positions):
@@ -3080,19 +3080,34 @@ class RiskManager:
                 get_positions(self.broker_account_id)
             )
         except Exception as exc:
-            logger.warning(
-                "risk_manager.authoritative_pnl_unavailable: account=%s "
-                "position_store_read_failed=%s",
-                self.broker_account_id,
-                exc,
-            )
+            logger.warning("risk_manager.authoritative_position_read_failed error=%s", type(exc).__name__)
             return None
         if broker_positions is None:
             return None
+        broker_qty = {}
+        verified_intraday = set()
         for position in broker_positions:
             net_qty = self._position_net_qty_for_flat_check(position)
-            if net_qty is None or net_qty != 0:
+            if net_qty is None:
                 return None
+            if net_qty:
+                symbol = (position.get("symbol") if isinstance(position, dict)
+                          else getattr(position, "symbol", None))
+                if not symbol:
+                    return None
+                key = str(symbol).strip().upper()
+                position_mode = getattr(position, "execution_mode", None)
+                virtual = getattr(position, "virtual", None)
+                if ((position_mode and position_mode != mode)
+                        or (virtual is not None and virtual != (mode == "SHADOW"))):
+                    return None
+                product = getattr(position, "product_type", None)
+                if (getattr(product, "value", product) == "INTRADAY"
+                        and key not in broker_qty and (mode != "SHADOW" or virtual is True)):
+                    verified_intraday.add(key)
+                else:
+                    verified_intraday.discard(key)
+                broker_qty[key] = broker_qty.get(key, 0) + net_qty
 
         pnl_engine = getattr(runtime, "pnl_engine", None)
         pnl_state_store = getattr(pnl_engine, "_state_store", None)
@@ -3105,47 +3120,81 @@ class RiskManager:
                 broker_account_id=BrokerAccountId(self.broker_account_id),
             )
         except Exception as exc:
-            logger.warning(
-                "risk_manager.authoritative_pnl_unavailable: account=%s "
-                "pnl_snapshot_read_failed=%s",
-                self.broker_account_id,
-                exc,
-            )
+            logger.warning("risk_manager.authoritative_pnl_read_failed error=%s", type(exc).__name__)
             return None
         if not snapshots:
             return None
-        for snapshot in snapshots:
-            try:
-                net_open_qty = int(float(getattr(snapshot, "net_open_qty", 0) or 0))
-                control_open_qty = int(
-                    float(getattr(snapshot, "control_open_qty", 0) or 0)
-                )
-            except (TypeError, ValueError):
+        # The same read supplies realized P&L and per-contract cost basis.
+        # Never sum the account seed mark and the per-strategy marks.
+        now = now or datetime.now(timezone.utc)
+        today = now.astimezone(IST).date()
+        basis = []
+        realized = 0.0
+        have_session = False
+        for snap in snapshots:
+            positions = getattr(snap, "open_positions", {})
+            if (str(snap.key.tenant_id) != str(self.tenant_id)
+                    or str(snap.key.broker_account_id) != str(self.broker_account_id)):
                 return None
-            if getattr(snapshot, "open_positions", None) or net_open_qty or control_open_qty:
+            if snap.session_date != today:
+                if positions or snap.session_date is None or snap.session_date > today:
+                    return None
+                continue
+            if getattr(snap, "net_open_qty", 0) or getattr(snap, "control_open_qty", 0):
+                if not positions:
+                    return None
+            have_session = True
+            realized += float(snap.realized_pnl)
+            basis.extend((str(snap.key.strategy_id), contract, leg) for contract, leg in positions.items())
+        if not have_session or not math.isfinite(realized):
+            return None
+        if not basis:
+            if broker_qty or self.open_positions:
                 return None
+            return _AuthoritativeAccountPnL(realized, 0.0, realized, "hub_pnl_engine_flat_account")
 
-        get_realized = getattr(pnl_engine, "get_display_realized_pnl_account", None)
-        if not callable(get_realized):
-            return None
-        try:
-            tenant_id = TenantId(self.tenant_id)
-            broker_account_id = BrokerAccountId(self.broker_account_id)
-            realized_pnl = float(get_realized(tenant_id, broker_account_id))
-        except Exception as exc:
-            logger.warning(
-                "risk_manager.authoritative_pnl_unavailable: account=%s "
-                "pnl_read_failed=%s",
-                self.broker_account_id,
-                exc,
-            )
-            return None
-        return _AuthoritativeAccountPnL(
-            realized_pnl=realized_pnl,
-            unrealized_pnl=0.0,
-            total_pnl=realized_pnl,
-            source="hub_pnl_engine_flat_account",
-        )
+        ledger_qty = {}
+        floating = 0.0
+        complete = True
+        exit_legs = []
+        for owner, contract, leg in basis:
+            symbol = contract.split(":", 1)[0]
+            if (symbol in verified_intraday and contract == symbol and broker_qty[symbol] == leg.qty
+                    and owner and not owner.startswith("__")):
+                exit_legs.append((owner, symbol, leg.qty))
+            ledger_qty[symbol] = ledger_qty.get(symbol, 0) + leg.qty
+            mark, _ = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=now)
+            if (mark is None or not math.isfinite(mark) or mark <= 0
+                    or not math.isfinite(leg.average_price) or leg.average_price <= 0):
+                complete = False
+                continue
+            floating += (mark - leg.average_price) * leg.qty
+        if not math.isfinite(floating):
+            complete = False
+        legs = tuple(exit_legs) if ledger_qty == broker_qty and len(exit_legs) == len(basis) else ()
+        if not complete or ledger_qty != broker_qty:
+            return _AuthoritativeAccountPnL(realized, None, None, "hub_pnl_engine_incomplete_mark", legs)
+        return _AuthoritativeAccountPnL(realized, floating, realized + floating, "hub_pnl_engine_open_account", legs)
+
+    def _cover_hub_loss(self, account: _AuthoritativeAccountPnL) -> None:
+        """Use the existing ownership-checked exit hook for Hub-only positions."""
+        if not account.exit_legs:
+            logger.error("risk_manager.hub_loss_unverified_exposure: reconcile open positions")
+            return
+        for owner, symbol, units in account.exit_legs:
+            matches = [
+                (label, meta) for label, meta in self.instrument_meta.items()
+                if str(meta.get("symbol") or meta.get("tradingsymbol") or "").upper() == symbol
+                and meta.get("token") and meta.get("exchange")
+            ]
+            if len(matches) != 1 or not self._submit_exit_via_hub(
+                label=matches[0][0], strategy_name=owner, exchange=str(matches[0][1]["exchange"]),
+                symboltoken=str(matches[0][1]["token"]), tradingsymbol=symbol,
+                side="BUY" if units < 0 else "SELL", quantity=abs(units),
+                trade_mode=self.current_trade_mode, tag="KILL_SWITCH_EXIT",
+                reason="KILL_SWITCH_ACCOUNT_LOSS",
+            ):
+                logger.error("risk_manager.hub_loss_exit_unconfirmed: reconcile contract=%s", symbol)
 
     def evaluate_account_loss(
         self,
@@ -3181,7 +3230,11 @@ class RiskManager:
                 }
         self._last_account_loss_eval_mono = now_mono
         legacy_unrealized_pnl, ltp_lookup = self._value_open_positions(as_of=now_ts)
-        authoritative_pnl = self._load_hub_authoritative_flat_account_pnl()
+        try:
+            authoritative_pnl = self._load_hub_authoritative_flat_account_pnl(now_ts)
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            logger.error("risk_manager.invalid_hub_evidence error=%s", type(exc).__name__)
+            authoritative_pnl = None
         authoritative_source: Optional[str] = None
         with self._state_lock:
             prior_realized_pnl = float(self.daily_realized_pnl)
@@ -3193,8 +3246,8 @@ class RiskManager:
 
             if authoritative_pnl is not None:
                 realized_pnl = float(authoritative_pnl.realized_pnl)
-                unrealized_pnl = float(authoritative_pnl.unrealized_pnl)
-                total_pnl = float(authoritative_pnl.total_pnl)
+                unrealized_pnl = authoritative_pnl.unrealized_pnl
+                total_pnl = authoritative_pnl.total_pnl
                 authoritative_source = authoritative_pnl.source
                 self.realized_pnl = realized_pnl
                 self.daily_realized_pnl = realized_pnl
@@ -3270,10 +3323,10 @@ class RiskManager:
             authoritative_source is not None
             and abs(prior_realized_pnl - realized_pnl) > 0.0001
         ):
-            logger.warning(
+            logger.info(
                 "risk_manager.authoritative_pnl_override: account=%s source=%s "
                 "legacy_daily_realized=%.2f authoritative_realized=%.2f "
-                "authoritative_total=%.2f",
+                "authoritative_total=%s",
                 self.broker_account_id,
                 authoritative_source,
                 prior_realized_pnl,
@@ -3341,7 +3394,17 @@ class RiskManager:
                     logger.error("Kill-switch square-off failed: %s", exc)
             self._persist_state()
         elif state_changed:
-            self._persist_state(force=False)
+            self._persist_state(force=realized_peak > prior_realized_peak or total_peak > prior_total_peak)
+        # Do not synchronously call the order bridge from inside the router.
+        # A pre-entry trip is already latched. Dispatch on the next stream cycle.
+        if (should_activate and self.kill_switch_square_off_open_positions and not has_open_positions
+                and authoritative_pnl and authoritative_pnl.source != "hub_pnl_engine_flat_account"):
+            self._pending_hub_loss_exit = True
+        if self._pending_hub_loss_exit and source != "hub_pre_entry" and authoritative_pnl:
+            self._pending_hub_loss_exit = False
+            if (self.kill_switch_activated and not has_open_positions
+                    and authoritative_pnl.source != "hub_pnl_engine_flat_account"):
+                self._cover_hub_loss(authoritative_pnl)
         # Issue #218 (PR #231 review): retry the durable-bridge propagation
         # on SUBSEQUENT account-loss evaluations after the initial attempt
         # failed. The first attempt happens inside the ``if should_activate:``
@@ -3372,6 +3435,7 @@ class RiskManager:
             "daily_total_pnl": total_pnl,
             "daily_peak_equity": float(realized_peak),
             "daily_peak_total_pnl": float(total_peak),
+            "authoritative_source": authoritative_source,
             "realized_drawdown": float(realized_drawdown),
             "total_drawdown": total_drawdown,
         }

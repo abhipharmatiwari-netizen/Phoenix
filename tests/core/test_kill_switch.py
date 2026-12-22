@@ -267,7 +267,9 @@ class _FakeFlatPnLEngine:
         self.realized_pnl = realized_pnl
         self._state_store = SimpleNamespace(
             list_account_snapshots=lambda **_: [
-                SimpleNamespace(net_open_qty=0, control_open_qty=0)
+                SimpleNamespace(net_open_qty=0, control_open_qty=0, realized_pnl=self.realized_pnl,
+                                key=SimpleNamespace(tenant_id="tenant-1", broker_account_id="A1"),
+                                session_date=dt.date(2026, 5, 21))
             ]
         )
 
@@ -277,6 +279,7 @@ class _FakeFlatPnLEngine:
 
 def _patch_cached_hub_runtime(monkeypatch, runtime):
     hub_runtime = importlib.import_module("app.hub.runtime")
+    runtime.pnl_execution_mode = getattr(runtime, "pnl_execution_mode", "LIVE")
 
     def fake_get_hub_runtime():
         return runtime
@@ -300,6 +303,28 @@ def _make_hub_live_risk_manager(tmp_path):
     rm.current_trade_mode = "LIVE"
     rm.set_operating_mode("HUB_AUTHORITATIVE")
     return rm
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
+@pytest.mark.parametrize("error", ["day", "mode", "nan", "account", "position", "no_ledger"])
+def test_unverified_hub_evidence_cannot_supply_peak(tmp_path, monkeypatch, mode, error):
+    rm = _make_hub_live_risk_manager(tmp_path)
+    rm.current_trade_mode = mode
+    snapshot = SimpleNamespace(
+        session_date=dt.date(2026, 5, 20 if error == "day" else 21),
+        key=SimpleNamespace(tenant_id="tenant-1", broker_account_id="other" if error == "account" else "A1"),
+        realized_pnl=float("nan") if error == "nan" else 9500, open_positions={},
+    )
+    runtime = SimpleNamespace(
+        pnl_execution_mode="PAPER" if error == "mode" else mode,
+        pnl_engine=SimpleNamespace(_state_store=SimpleNamespace(
+            list_account_snapshots=lambda **kw: [] if error == "no_ledger" else [snapshot],
+        )),
+        state_store=SimpleNamespace(get_positions=lambda _: [{"netqty": 30}] if error == "position" else []),
+    )
+    _patch_cached_hub_runtime(monkeypatch, runtime)
+    assert rm._load_hub_authoritative_flat_account_pnl(dt.datetime(2026, 5, 21, tzinfo=dt.timezone.utc)) is None
+    assert rm.daily_peak_equity == 0
 
 
 def test_hub_authoritative_flat_account_pnl_overrides_legacy_mark_pnl(

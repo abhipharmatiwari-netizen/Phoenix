@@ -2345,7 +2345,12 @@ class OrderLifecycleService:
                     "OrderLifecycleService: PnL update failed for broker_order_id=%s",
                     broker_order_id,
                 )
-            # Wire control PnL: on_open_position for SELL-ENTRY, on_close_position for BUY-EXIT.
+            # Production accounting already applied this fill to the contract
+            # basis in the claim transaction. A second strategy-level write
+            # loses per-contract ownership and races the next booking.
+            if getattr(self._pnl_engine, "accounts_for_control_fills", False) is True:
+                return
+            # Legacy adapters require explicit opening and closing hooks.
             # purpose is stored on ctx; side alone is used as safe fallback.
             _purpose = str(ctx.purpose or "").strip().upper()
             _side = str(ctx.side or "").strip().upper()

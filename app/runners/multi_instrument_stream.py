@@ -255,7 +255,18 @@ def _submit_position_trailing_lock_tick(
 _DISABLE_TRADING_WINDOW_FILTER = os.getenv("DISABLE_TRADING_WINDOW_FILTER", "false").lower() == "true"
 
 _daily_levels_state: dict[str, Any] = {"cache": None, "instruments": None}
-RUNTIME_EXIT_STRATEGY_ID = StrategyId("__runtime_exit__")
+
+
+def _runtime_exit_owner(name, registry):
+    raw = str(name or "").strip()
+    if not raw or raw.startswith("__"):
+        return None
+    canonical = canonicalize_strategy_name(raw, source="runtime_exit_strategy_name")
+    return registry.get(canonical) or registry.get(raw) or next(
+        (owner for owner in registry.values() if str(owner) == raw), None,
+    )
+
+
 _UNIVERSE_HEALTH_LOCK = threading.Lock()
 _UNIVERSE_HEALTH_STATE: dict[str, Any] = {
     "status": "unknown",
@@ -3970,37 +3981,10 @@ def stream_multi_instruments(
                 return False
 
             strategy_name_raw = str(strategy_name or "").strip()
-            strategy_name_key = (
-                canonicalize_strategy_name(
-                    strategy_name_raw,
-                    source="runtime_exit_strategy_name",
-                )
-                if strategy_name_raw
-                else ""
-            )
-            resolved_id = (
-                strategy_id_by_name.get(strategy_name_key)
-                or strategy_id_by_name.get(strategy_name_raw)
-            )
-            # §74: In LIVE hub-authoritative mode the synthetic __runtime_exit__
-            # fallback is forbidden — it breaks OwnershipKey canonicalization and
-            # the exit audit trail.  Refuse the exit rather than poison the DB
-            # with an unattributable ownership record.
-            if resolved_id is None:
-                if str(trade_mode or "").upper() == "LIVE":
-                    logger.error(
-                        "runtime_exit.strategy_unresolvable: LIVE mode requires a real "
-                        "strategy_id for hub exits but strategy_name=%r is not in the "
-                        "strategy registry. Exit for label=%s REFUSED to prevent "
-                        "__runtime_exit__ contamination in OwnershipKeys. "
-                        "Ensure the caller provides the owning strategy name.",
-                        strategy_name_raw or None,
-                        label,
-                    )
-                    return False
-                # Non-LIVE (SHADOW, PAPER): allow synthetic fallback for testing.
-                resolved_id = RUNTIME_EXIT_STRATEGY_ID
-            strategy_id = resolved_id
+            strategy_id = _runtime_exit_owner(strategy_name_raw, strategy_id_by_name)
+            if strategy_id is None:
+                logger.error("runtime_exit.strategy_unresolvable: refusing exit for label=%s", label)
+                return False
             submit_tag = str(tag or reason or "RUNTIME_EXIT").strip()
             order_req = OrderRequest(
                 symbol=str(tradingsymbol or label or "").strip() or str(label),
@@ -4047,10 +4031,10 @@ def stream_multi_instruments(
         # In hub-authoritative LIVE mode the direct broker fallback path is
         # structurally forbidden (Issue #54 / Architecture §LIVE-exit-routing).
         # HUB_ROUTE_RUNTIME_EXITS must be true and hub identity vars must be set.
-        if trade_mode == "LIVE" and _runtime_settings().use_hub_router:
+        if trade_mode in {"LIVE", "SHADOW"} and _runtime_settings().use_hub_router:
             raise P0RuleViolation(
                 54,
-                "LIVE hub-authoritative mode requires HUB_ROUTE_RUNTIME_EXITS=true "
+                "Hub-authoritative mode requires HUB_ROUTE_RUNTIME_EXITS=true "
                 "and valid HUB_DEFAULT_TENANT_ID / HUB_DEFAULT_BROKER_ACCOUNT_ID. "
                 f"Current: HUB_ROUTE_RUNTIME_EXITS={os.getenv('HUB_ROUTE_RUNTIME_EXITS', 'true')!r} "
                 f"tenant={runtime_exit_default_tenant!r} "
@@ -4799,12 +4783,19 @@ def stream_multi_instruments(
     for entry in token_list:
         logger.info(f"   Exchange {entry.get('exchangeType')}: {len(entry.get('tokens', []))} tokens")
     
+    # QUOTE (2) omits depth. SNAP_QUOTE (3) gives both modes the same
+    # top-of-book feed. The broker adapter alone determines execution.
+    subscribe_mode = int(os.getenv("MARKET_DATA_SUBSCRIBE_MODE", "3"))
+    if subscribe_mode not in (2, 3):
+        raise ValueError("MARKET_DATA_SUBSCRIBE_MODE must be 2 or 3")
+    logger.info("Market data subscription mode=%d", subscribe_mode)
     runner = SmartWebSocketRunner(
         auth_header_value,
         api_key,
         client_code,
         feed_token,
         token_list,
+        subscribe_mode=subscribe_mode,
     )
     if index_required_labels:
         index_monitor = IndexFeedMonitor(

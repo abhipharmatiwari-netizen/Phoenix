@@ -104,6 +104,7 @@ x-live-backend-env: &live-backend-env
   REQUIRE_LIVE_TRADE_MODE: "true"
   # Canonical risk state file path. Mounts to /app/state so it is distinct from
   # the log volume and survives log rotation. Override via PHOENIX_STATE_HOST_PATH.
+  MARKET_DATA_SUBSCRIBE_MODE: "${MARKET_DATA_SUBSCRIBE_MODE:-3}"
   RISK_STATE_PATH: "/app/state/risk_positions.json"
   DISABLE_TRADING_WINDOW_FILTER: "false"
 

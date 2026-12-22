@@ -1,10 +1,10 @@
 # Phoenix SHADOW and LIVE parity checklist
 
-[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 21 December 2026
+[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 22 December 2026
 
 A checked box records a verified result within the stated scope. Leave partial work unchecked. Check a phase gate only after its tasks pass together. For each update, add the test or sanitized observation to the evidence log. Local tests do not authorize deployment.
 
-## Progress on 21 December 2026
+## Progress on 22 December 2026
 
 **49 of 58 boxes checked.** The nine open boxes include three phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
@@ -16,7 +16,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 | 3 · Risk | 8/8 | Matched decisions at the inspected limits and verified failure handling in isolated storage. |
 | 4 · Lifecycle | 7/7 | Verified external and virtual closes, ownership, re-entry and end-of-day recovery in paired database tests. |
 | 5 · Execution model | 4/4 | Replayed price eligibility, size, margin and timing across restarts. Market observation continues in Phase 8. |
-| 6 · Comparison | 4/5 | CI enforcement and comparison across complete sessions |
+| 6 · Comparison | 4/5 | Paired historical risk and CI step implemented. Await hosted CI verification. |
 | 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
 | 8 · Release | 1/7 | Historical replay, staging, rollback and market observation |
 
@@ -105,6 +105,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 - [x] Deliberately vary fill prices and attribute the resulting differences.
   - With zero fees the same 30-unit short earned ₹300 at matched prices. A ₹0.25 higher exit reduced P&L by ₹7.50. A ₹0.05 adverse tick on each side reduced it by ₹3. The order sequence, contract and quantity matched.
 - [ ] **Phase gate** — Run in CI, reject unexplained differences and assert zero external order calls.
+  - The [22 December replay](observations/SHADOW-2026-12-22-replay.md) covers all 48 observed fills, intraday prices, missing marks, a manager restart and the first detected trip in each mode. The [CI step](../.github/workflows/ci.yml) runs the historical test with the paired strategy, lifecycle, execution and safety suites. Raw tick and indicator regeneration remain limited by the retained data.
 
 ## Phase 7 · Operator visibility
 
@@ -129,6 +130,7 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 | Date | Scope | Evidence |
 | --- | --- | --- |
+| 22 Dec 2026 | Corrective backlog and Phase 6 | 180 paired and supporting checks passed within 3,241 local passes and 23 skips. All 19 isolated PostgreSQL tests passed separately. Three Docker boots verified 31 migrations, readiness and virtual fills. See the [replay evidence](observations/SHADOW-2026-12-22-replay.md). |
 | 21 Dec 2026 | Phase 5 | The controlled 60-unit replay repeated the same IDs, quantities, prices, fees and times. A 150 ms wait increased the average buy from ₹101 to ₹101.50. The same stream with only a ₹2 order fee still averaged ₹101. |
 | 21 Dec 2026 | Phase 4 lifecycle | All four paired PostgreSQL cases passed. A ledger failure and a failure after the outbox update both rolled back. Recovery sent no replacement order. Each mode booked four #405 trades, realized ₹762 and sent one end-of-day cover. The manual and equivalent virtual closes each realized ₹200. |
 | 20 Dec 2026 | Phase 3 risk gate | 166 focused checks passed within the local CI selection of 3,175 passes and 19 skips. All 17 opt-in database tests passed separately. Two strategy identifier cases had no parameters. Both modes matched across five exit orderings at two sets of thresholds. Read-only checks confirmed the deployed loss and capital settings. The backend was left unchanged. |
@@ -148,6 +150,8 @@ Review any replacement of the router or risk manager, new service, storage redes
 | 20 Dec 2026 | Database and Docker | Nine additional [PostgreSQL checks](../tests/integration/test_mode_checkpoint_postgres.py) passed, including applying [migration 029](../migrations/029_dashboard_users.sql) twice, preserving an existing row and rejecting a duplicate email. The [Docker smoke test](../scripts/smoke/shadow_restart.py) verified all 31 migrations, an empty users table and three healthy and ready boots. The second restart retained a single 60-unit fill at ₹105 with ₹8 charged. No deployed data, containers or broker were used. |
 
 ## SHADOW trading session observations
+
+- [2026-12-22](observations/SHADOW-2026-12-22.md) · 8/8 windows recorded · 9 distinct findings · 9 linked issues
 
 - [2026-12-21](observations/SHADOW-2026-12-21.md) · 8/8 windows · previous image `a7281fc` · 20 virtual fills, ₹1,116.75 realized, flat at close. Seven automatic findings and one report correction are tracked in #407–#414. This session predates Phase 5.
   - After close, image `8a33ea6` passed the SHADOW deployment checks and retained all 31 historical orders. [#415](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/415) tracks an incomplete daily-levels load. A manual cache refresh restored all five reference levels. Nine scheduled sessions remain.
