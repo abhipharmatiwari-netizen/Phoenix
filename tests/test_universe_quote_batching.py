@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from app.core import universe_builder as ub
 
@@ -108,3 +111,38 @@ def test_get_ltp_for_tokens_retries_after_timeout_without_unboundlocal(monkeypat
 
     assert result[("NSE", "99926074")] == 12000.0
     assert _FlakyConnection.calls == 2
+
+
+def test_late_batch_and_wrong_exchange_are_not_used(monkeypatch):
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("ANGEL_HTTPS_PROXY", raising=False)
+    monkeypatch.setattr(ub.http.client, "HTTPSConnection", _FakeConnection)
+    monkeypatch.setattr(ub.rate_limiter, "acquire", lambda *_: None)
+    monkeypatch.setattr(ub, "UNIVERSE_QUOTE_MAX_ATTEMPTS", 1)
+    times = iter([0, 1, 101])
+    monkeypatch.setattr(ub, "threshold_for_class", lambda _: 60)
+    monkeypatch.setattr(ub, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    with pytest.raises(RuntimeError, match="after 1 attempts"):
+        ub.get_ltp_for_tokens("dummy", "dummy", {"NSE": ["99926000"]})
+    monkeypatch.setattr(ub.time, "monotonic", lambda: 0)
+    with pytest.raises(RuntimeError, match="after 1 attempts"):
+        ub.get_ltp_for_tokens("dummy", "dummy", {"BSE": ["99926000"]})
+
+
+@pytest.mark.parametrize("status", [401, 403, 200])
+def test_quote_auth_failure_propagates_without_retry_or_provider_text(monkeypatch, status):
+    for name in ("HTTPS_PROXY", "https_proxy", "ANGEL_HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    calls = []
+
+    def denied(self):
+        calls.append(True)
+        return SimpleNamespace(status=status, read=lambda: b'{"status":false,"errorcode":"AG8001","message":"private"}')
+
+    monkeypatch.setattr(ub.http.client, "HTTPSConnection", _FakeConnection)
+    monkeypatch.setattr(_FakeConnection, "getresponse", denied)
+    monkeypatch.setattr(ub.rate_limiter, "acquire", lambda *_: None)
+    with pytest.raises(PermissionError, match="^Unauthorized quote request$"):
+        ub.get_ltp_for_tokens("dummy", "dummy", {"NSE": ["99926000"]})
+    assert calls == [True]

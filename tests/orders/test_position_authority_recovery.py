@@ -188,3 +188,19 @@ def test_auto_recovery_does_not_clear_when_broker_position_exists(monkeypatch):
     assert result["skipped"][0]["reason"] == "broker_position_nonzero"
     record = next(iter(lifecycle.records.values()))
     assert record.position_state == "RECONCILING"
+
+
+def test_zero_exit_confirmation_is_distinct_from_recovery(monkeypatch):
+    monkeypatch.setattr(recovery, "emit_audit_event", lambda **kw: None)
+    monkeypatch.setattr(recovery, "_persist_flat_clear", lambda **kw: 0)
+    state = StateStore()
+    state.set_positions("A1", [])
+    _mark_broker_snapshots_fresh(state)
+    for qty, expected in [(0, 1), (30, 0)]:
+        record = _record(state="FLAT_PENDING_CONFIRMATION", net_qty=qty)
+        record.state_reason = "exit_fill_observed_pending_broker_flat_confirmation"
+        result = recovery.auto_recover_broker_flat_zero_qty_records(
+            lifecycle=_Lifecycle([record]), state_store=state, broker_account_id="A1",
+        )
+        assert result["confirmed_exits"] == expected
+        assert result["recovered"] == 1

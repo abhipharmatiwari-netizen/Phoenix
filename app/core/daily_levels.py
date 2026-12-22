@@ -5,8 +5,10 @@ Used by strategies that need daily reference levels.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import math
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -47,6 +49,7 @@ class DailyLevelsCache:
         self._clock: IClock = clock or SystemClock()
         self._levels: Dict[str, DailyLevels] = {}
         self._loaded_for_date: Optional[date] = None
+        self._requested: frozenset[str] = frozenset()
         self._refresh_lock = threading.Lock()
 
     # Refresh cached levels for a list of instruments if needed.
@@ -55,35 +58,28 @@ class DailyLevelsCache:
             return self._refresh_missing(instruments)
 
     def _refresh_missing(self, instruments: Iterable[Dict[str, Any]]) -> bool:
-        today = self._clock.now_utc().date()
+        today = self._today()
         if self._loaded_for_date != today:
             self._levels.clear()
             self._loaded_for_date = today
         from_dt = today - timedelta(days=self._lookback_days)
         to_dt = today
-        requested: set[str] = set()
-
-        for inst in instruments:
-            label = str(inst.get("label") or "")
+        allowed = {"NIFTY_IDX", "BANKNIFTY_IDX", "FINNIFTY_IDX", "SENSEX_IDX", "MIDCPNIFTY_IDX"}
+        indices = [
+            inst for inst in instruments
+            if str(inst.get("label") or "").upper() in allowed
+            and str(inst.get("kind") or "").upper() in ("", "UNDERLYING")
+        ]
+        # Publish the full requirement before the first blocking provider call.
+        self._requested = frozenset(str(inst["label"]) for inst in indices)
+        for inst in indices:
+            label = str(inst["label"])
             exchange = inst.get("exchange") or inst.get("segment") or inst.get("exch_seg")
             token = inst.get("token")
-            kind = str(inst.get("kind") or "").upper()
-            if kind and kind != "UNDERLYING":
-                continue
-            allowed_underlyings = {
-                "NIFTY_IDX",
-                "BANKNIFTY_IDX",
-                "FINNIFTY_IDX",
-                "SENSEX_IDX",
-                "MIDCPNIFTY_IDX",
-            }
-            if label.upper() not in allowed_underlyings:
-                continue
-            requested.add(label)
             if label in self._levels:
                 continue
             if not label or not exchange or token is None:
-                logger.debug("Skipping instrument without exchange/token: %s", inst)
+                logger.debug("Skipping index without exchange/token: %s", label)
                 continue
             try:
                 levels = self._fetch_last_daily_candle(
@@ -106,11 +102,20 @@ class DailyLevelsCache:
                 levels.pclose,
             )
 
-        return bool(requested) and requested.issubset(self._levels)
+        return bool(self._requested) and self._requested.issubset(self._levels)
+
+    def _today(self) -> date:
+        return self._clock.now_utc().astimezone(ZoneInfo("Asia/Kolkata")).date()
+
+    def coverage(self) -> dict[str, int]:
+        # Health polling must never wait for a historical HTTP request.
+        requested = self._requested
+        present = sum(label in self._levels for label in requested) if self._loaded_for_date == self._today() else 0
+        return {"required": len(requested), "available": present, "missing": len(requested) - present}
 
     # Return cached levels for a label, if available.
     def get_for_label(self, label: str) -> Optional[DailyLevels]:
-        return self._levels.get(label)
+        return self._levels.get(label) if self._loaded_for_date == self._today() else None
 
     # Fetch the most recent completed daily candle and convert to levels.
     def _fetch_last_daily_candle(
@@ -136,8 +141,9 @@ class DailyLevelsCache:
         for attempt in range(3):
             rate_limiter.acquire("dailyLevels")
             rate_limiter.acquire("historical")
-            conn = _make_angel_connection()
+            conn = None
             try:
+                conn = _make_angel_connection()
                 conn.request(
                     "POST",
                     "/rest/secure/angelbroking/historical/v1/getCandleData",
@@ -146,14 +152,32 @@ class DailyLevelsCache:
                 )
                 res = conn.getresponse()
                 text = res.read().decode("utf-8")
+            except (OSError, http.client.HTTPException) as exc:
+                if attempt == 2:
+                    raise
+                logger.info("Daily levels transient transport failure type=%s retry=%d", type(exc).__name__, attempt + 1)
+                continue
             finally:
-                conn.close()
-            limited = res.status == 429 or (
+                if conn is not None:
+                    conn.close()
+            limited = res.status in {408, 429, 500, 502, 503, 504} or (
                 res.status == 403 and "exceeding access rate" in text.lower()
             )
+            # A provider can return HTTP 200 with an unsuccessful status.
+            # Never retry an explicit authentication or permission failure.
+            if res.status == 200:
+                try:
+                    decoded = json.loads(text)
+                except json.JSONDecodeError:
+                    decoded = {}
+                if isinstance(decoded, dict) and not decoded.get("status"):
+                    message = str(decoded.get("message") or "").lower()
+                    limited = decoded.get("errorcode") != "AG8001" and not any(
+                        term in message for term in ("token", "unauthorized", "forbidden", "permission")
+                    )
             if not limited or attempt == 2:
                 break
-            logger.info("Daily levels rate limited for %s:%s, retrying read", exch_seg, token)
+            logger.info("Daily levels temporary failure http=%s retry=%d", res.status, attempt + 1)
         if res.status != 200:
             logger.warning(
                 "Historical fetch failed for %s:%s http=%s",
@@ -170,7 +194,7 @@ class DailyLevelsCache:
         except json.JSONDecodeError:
             logger.warning("Historical fetch invalid JSON for %s:%s", exch_seg, token)
             return None
-        if not data.get("status"):
+        if not isinstance(data, dict) or not data.get("status"):
             logger.warning("Historical fetch failed for %s:%s", exch_seg, token)
             return None
         data_block = data.get("data", {})
@@ -186,10 +210,13 @@ class DailyLevelsCache:
                     dt = datetime.fromisoformat(str(ts_raw))
                 if dt.date() >= to_date:
                     continue
-                return DailyLevels(
-                    trading_date=dt.date(), pdh=float(h), pdl=float(low_),
-                    pclose=float(c), popen=float(o),
-                )
+                values = tuple(map(float, (o, h, low_, c)))
+                if not all(math.isfinite(v) and v > 0 for v in values):
+                    return None
+                opening, high, low, close = values
+                if not (low <= opening <= high and low <= close <= high):
+                    return None
+                return DailyLevels(trading_date=dt.date(), pdh=high, pdl=low, pclose=close, popen=opening)
             except (ValueError, TypeError, OSError, OverflowError):
                 logger.warning("Malformed candle for %s:%s", exch_seg, token)
                 return None

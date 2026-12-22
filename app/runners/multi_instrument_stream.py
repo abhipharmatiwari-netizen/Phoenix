@@ -379,6 +379,11 @@ def get_active_instrument_count() -> int:
     return len(instruments)
 
 
+def daily_levels_coverage() -> dict[str, int] | None:
+    cache = _daily_levels_state.get("cache")
+    return cache.coverage() if cache is not None else None
+
+
 # Refresh the daily levels cache on demand.
 def refresh_daily_levels_cache() -> bool:
     cache = _daily_levels_state.get("cache")
@@ -389,7 +394,7 @@ def refresh_daily_levels_cache() -> bool:
     try:
         return cache.refresh_for_instruments(instruments)
     except Exception as exc:
-        logger.warning("Daily levels manual refresh failed: %s", exc)
+        logger.warning("Daily levels refresh failed type=%s", type(exc).__name__)
         return False
 
 
@@ -2587,7 +2592,7 @@ def stream_multi_instruments(
     try:
         daily_levels_cache.refresh_for_instruments(instruments)
     except Exception as exc:
-        logger.warning("Daily levels refresh failed: %s", exc)
+        logger.warning("Daily levels refresh failed type=%s", type(exc).__name__)
     feed_warn_seconds = int(
         os.getenv(
             "FEED_STALE_WARN_SECONDS",
@@ -4907,6 +4912,9 @@ def stream_multi_instruments(
                     jwt_token=jwt_token,
                     api_key=api_key,
                 )
+                if daily_levels_cache.coverage()["missing"]:
+                    # Retry only missing indices on the normal universe refresh cycle.
+                    refresh_daily_levels_cache()
                 new_underlying_name_to_label = {
                     meta.get("underlying"): label
                     for label, meta in new_instrument_meta.items()

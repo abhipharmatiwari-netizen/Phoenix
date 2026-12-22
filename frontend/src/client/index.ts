@@ -1,3 +1,4 @@
+import jwtDecode from 'jwt-decode';
 import { MatrixResponse } from '../types/controlTower';
 import { AlertsResponse, HealthSummary, MitigationsResponse } from '../types/health';
 import type { WebSocketConnectionDescriptor } from '../hooks/useWebSocket';
@@ -480,6 +481,9 @@ export function storeAuthSession(
   }
 
   const normalizedToken = token.trim();
+  if (inMemoryAuthToken !== (normalizedToken || null)) {
+    sessionVersion += 1;
+  }
   inMemoryAuthToken = normalizedToken || null;
   purgeLegacyStoredAuthSession();
 
@@ -490,6 +494,7 @@ export function clearAuthSession(): void {
   if (typeof window === 'undefined') {
     return;
   }
+  sessionVersion += 1;
   inMemoryAuthToken = null;
   purgeLegacyStoredAuthSession();
   dispatchAuthSessionChanged();
@@ -520,6 +525,17 @@ function bffPath(path: string): string {
 }
 
 let refreshInFlight: Promise<string | null> | null = null;
+let sessionVersion = 0;
+
+// The expiry hint schedules renewal only. The server always authorizes requests.
+function needsRenewal(token: string): boolean {
+  try {
+    const { exp } = jwtDecode<{ exp?: number }>(token);
+    return typeof exp === 'number' && Number.isFinite(exp) && exp * 1000 <= Date.now() + 30000;
+  } catch {
+    return false;
+  }
+}
 
 function isAuthPath(path: string): boolean {
   const normalized = `/${path.replace(/^\/+/, '')}`;
@@ -530,10 +546,12 @@ function isAuthPath(path: string): boolean {
 
 async function refreshStoredSession(launchTicket: string | null = null): Promise<string | null> {
   if (!refreshInFlight) {
+    const version = sessionVersion;
     const refresh = async () => {
+      if (version !== sessionVersion) return null;
       if (launchTicket) {
         const token = await refreshStoredSessionOnce(launchTicket);
-        if (token) {
+        if (token || version !== sessionVersion) {
           return token;
         }
       }
@@ -551,6 +569,7 @@ async function refreshStoredSession(launchTicket: string | null = null): Promise
 }
 
 async function refreshStoredSessionOnce(launchTicket?: string): Promise<string | null> {
+  const version = sessionVersion;
   let response: Response;
   try {
     const refreshUrl = launchTicket ? '/auth/refresh' : buildUrl(BACKEND_BASE_URL, '/auth/refresh');
@@ -568,9 +587,10 @@ async function refreshStoredSessionOnce(launchTicket?: string): Promise<string |
   }
 
   const raw = await response.text();
+  if (version !== sessionVersion) return null;
   const payload = raw ? safeJsonParse(raw) : null;
   if (!response.ok) {
-    if (response.status === 400 || response.status === 401) {
+    if (!launchTicket && (response.status === 400 || response.status === 401)) {
       clearAuthSession();
     }
     return null;
@@ -604,7 +624,16 @@ async function request<T>({
   if (!requestHeaders.has('Accept')) {
     requestHeaders.set('Accept', 'application/json');
   }
-  const storedToken = getStoredAuthToken();
+  let storedToken = getStoredAuthToken();
+  let renewed = false;
+  if (storedToken && method === 'GET' && !requestHeaders.has('Authorization')
+      && !isAuthPath(path) && needsRenewal(storedToken)) {
+    storedToken = await refreshStoredSession();
+    if (!storedToken || storedToken !== getStoredAuthToken()) {
+      throw new Error('Session renewal unavailable');
+    }
+    renewed = true;
+  }
   const attachedStoredToken = Boolean(storedToken && !requestHeaders.has('Authorization'));
   if (storedToken && attachedStoredToken) {
     requestHeaders.set('Authorization', `Bearer ${storedToken}`);
@@ -629,9 +658,11 @@ async function request<T>({
   });
 
   let response = await send();
-  if (response.status === 401 && attachedStoredToken && !isAuthPath(path)) {
+  if (response.status === 401 && attachedStoredToken && !isAuthPath(path)
+      && !renewed && storedToken === getStoredAuthToken()) {
     const refreshedToken = await refreshStoredSession();
-    if (refreshedToken) {
+    if (refreshedToken && refreshedToken === getStoredAuthToken()) {
+      storedToken = refreshedToken;
       requestHeaders.set('Authorization', `Bearer ${refreshedToken}`);
       response = await send();
     }
@@ -644,7 +675,8 @@ async function request<T>({
     const detail = typeof payload === 'object' && payload !== null
       ? (payload as { detail?: unknown }).detail
       : payload;
-    if (response.status === 401 && attachedStoredToken && !isAuthPath(path)) {
+    if (response.status === 401 && attachedStoredToken && !isAuthPath(path)
+        && storedToken === getStoredAuthToken()) {
       clearAuthSession();
     }
     throw new Error(formatErrorDetail(detail, `${response.status} ${response.statusText}`));

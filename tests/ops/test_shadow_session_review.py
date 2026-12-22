@@ -109,3 +109,14 @@ def test_pre_phase5_and_current_log_formats_match_orders_without_duplicate_total
     assert counts["fills"] == 3 and counts["fallback"] == 2
     assert set(findings) == {"Network timeout while fetching market quotes", "Admin dashboard checks returned HTTP 401",
                              "Position trailing lock submitted protective exits"}
+
+
+def test_expected_cooloff_and_confirmations_separate_from_mark_and_gap_findings():
+    messages = ["[WARNING] ENTRY_BLOCKED_COOLOFF", "position.exit_flat_confirmed count=2",
+                "universe.quote_recovered attempts=2", "[WARNING] mark.unavailable: reason=future_quote",
+                "[WARNING] Resetting indicator state due to stale_gap"]
+    findings, counts = review.classify([f"{OPEN.isoformat()} {line}" for line in messages],
+                                       "backend", OPEN, OPEN + timedelta(minutes=2))
+    assert counts["cooldowns"] == counts["quote_recoveries"] == 1
+    assert counts["confirmed"] == 2
+    assert set(findings) == {"Future-dated valuation rejected", "Indicator reset after a missing interval"}

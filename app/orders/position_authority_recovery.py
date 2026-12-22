@@ -395,6 +395,7 @@ def auto_recover_broker_flat_zero_qty_records(
 
     account_filter = str(broker_account_id or "").strip()
     recovered: list[dict[str, Any]] = []
+    confirmed_exits = 0
     skipped: list[dict[str, Any]] = []
 
     for record in _iter_lifecycle_position_records(lifecycle):
@@ -485,6 +486,11 @@ def auto_recover_broker_flat_zero_qty_records(
             )
             continue
 
+        normal_exit = (
+            state_text == "FLAT_PENDING_CONFIRMATION"
+            and getattr(record, "state_reason", "") == "exit_fill_observed_pending_broker_flat_confirmation"
+            and _safe_float(getattr(record, "net_qty", None)) == 0
+        )
         prior = lifecycle.force_clear_position_record(
             scope_key=scope_key,
             reason=reason,
@@ -565,6 +571,8 @@ def auto_recover_broker_flat_zero_qty_records(
                 "degraded_scope_recovery_error": degraded_scope_recovery_error,
             },
         )
+        if normal_exit and persist_error is None and degraded_scope_recovery_error is None:
+            confirmed_exits += 1
         recovered.append(
             {
                 "scope_key": scope_key,
@@ -582,6 +590,7 @@ def auto_recover_broker_flat_zero_qty_records(
     return {
         "status": status,
         "recovered": len(recovered),
+        "confirmed_exits": confirmed_exits,
         "records": recovered,
         "skipped": skipped,
     }

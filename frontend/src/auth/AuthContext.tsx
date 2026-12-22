@@ -116,7 +116,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (!token) {
       setUser(null);
-      clearAuthSession();
+      // Initial cookie restoration may already be in flight.
+      if (readStoredToken()) clearAuthSession();
       return;
     }
 
