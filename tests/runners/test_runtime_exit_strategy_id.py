@@ -20,10 +20,7 @@ def _make_submitter(trade_mode: str, strategy_registry: dict):
     We re-implement the same logic as the production closure but in isolation
     so the test doesn't depend on stream startup side-effects.
     """
-    from app.strategies.identifiers import StrategyId
-    from app.strategies.naming import canonicalize_strategy_name
-
-    RUNTIME_EXIT_STRATEGY_ID = StrategyId("__runtime_exit__")
+    from app.runners.multi_instrument_stream import _runtime_exit_owner
 
     def _submit(
         *,
@@ -44,23 +41,7 @@ def _make_submitter(trade_mode: str, strategy_registry: dict):
         if int(quantity or 0) <= 0:
             return False
 
-        strategy_name_raw = str(strategy_name or "").strip()
-        strategy_name_key = (
-            canonicalize_strategy_name(strategy_name_raw, source="test")
-            if strategy_name_raw
-            else ""
-        )
-        resolved_id = (
-            strategy_registry.get(strategy_name_key)
-            or strategy_registry.get(strategy_name_raw)
-        )
-
-        if resolved_id is None:
-            if str(trade_mode or "").upper() == "LIVE":
-                return False  # LIVE refuses __runtime_exit__ fallback
-            resolved_id = RUNTIME_EXIT_STRATEGY_ID
-
-        return resolved_id  # return the id so tests can inspect it
+        return _runtime_exit_owner(strategy_name, strategy_registry) or False
 
     return _submit
 
@@ -103,19 +84,11 @@ def test_live_mode_succeeds_with_known_strategy():
     assert result == sid, "LIVE mode should use the real strategy_id when resolved"
 
 
-def test_shadow_mode_allows_runtime_exit_fallback():
-    """In SHADOW mode, unresolvable strategy_name is allowed to fall back to __runtime_exit__."""
-    from app.strategies.identifiers import StrategyId
-    submit = _make_submitter("SHADOW", {})
-    result = submit(
-        label="NIFTY_ATM_CE_24000",
-        strategy_name=None,
-        side="BUY",
-        quantity=65,
-    )
-    assert result == StrategyId("__runtime_exit__"), (
-        "SHADOW mode should allow __runtime_exit__ fallback for test/simulation exits"
-    )
+def test_shadow_mode_refuses_synthetic_runtime_exit():
+    assert _make_submitter("SHADOW", {})(
+        label="NIFTY_ATM_CE_24000", strategy_name=None, side="BUY", quantity=65,
+    ) is False
+
 
 
 def test_contamination_marker_includes_runtime_exit():

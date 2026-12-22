@@ -61,9 +61,11 @@ class RiskEngine:
         self,
         pnl_engine: Optional[PnLEngine] = None,
         account_loss_guard_store: Optional[AccountLossGuard] = None,
+        refresh_account_loss=None,
     ) -> None:
         self._configs: Dict[Tuple[TenantId, BrokerAccountId], RiskConfig] = {}
         self._pnl_engine = pnl_engine
+        self._refresh_account_loss = refresh_account_loss
         self._account_loss_guard = (
             account_loss_guard_store
             if account_loss_guard_store is not None
@@ -222,6 +224,17 @@ class RiskEngine:
                 reason=decision[1],
             )
             return decision
+
+        # A fill and a new signal can arrive between two stream evaluations.
+        # Refresh the registered stream manager before allowing new exposure.
+        if self._refresh_account_loss is not None and not is_exit_order:
+            try:
+                reason = self._refresh_account_loss(tenant_id, broker_account_id)
+            except Exception:
+                logger.exception("Account protection refresh failed")
+                return False, "account_protection_unavailable"
+            if reason:
+                return False, reason
 
         guard_snapshot = None
         if self._account_loss_guard is not None:

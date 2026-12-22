@@ -340,6 +340,8 @@ class HubRuntime:
 
         # Core engines
         self.capital_engine = CapitalEngine()
+        # Bind risk reads to the same execution namespace as the durable ledger.
+        self.pnl_execution_mode = _runtime_trade_mode()
         self.pnl_state_store = build_pnl_state_store(self.settings)
         self.pnl_engine = PnLEngine(
             state_store=self.pnl_state_store,
@@ -349,7 +351,9 @@ class HubRuntime:
             pnl_engine=self.pnl_engine,
             settings=self.settings,
         )
-        self.risk_engine = RiskEngine(pnl_engine=self.pnl_engine)
+        self.risk_engine = RiskEngine(
+            pnl_engine=self.pnl_engine, refresh_account_loss=self._refresh_account_loss,
+        )
         self.profit_sweep_engine = SweepProfitEngine(self.pnl_engine)
 
         # Hub + state store
@@ -1039,6 +1043,30 @@ class HubRuntime:
                 self._legacy_kill_switch_first_active_at = now_utc
             elif not new_active:
                 self._legacy_kill_switch_first_active_at = None
+
+    def _refresh_account_loss(self, tenant_id, broker_account_id) -> str | None:
+        """Check the registered account before entry even between stream ticks."""
+        for key, manager in self.iter_legacy_risk_managers():
+            if key != str(broker_account_id) or str(manager.tenant_id) != str(tenant_id):
+                continue
+            if self.pnl_execution_mode not in {"LIVE", "SHADOW"}:
+                continue
+            if manager.current_trade_mode != self.pnl_execution_mode:
+                return "account_protection_mode_mismatch"
+            result = manager.evaluate_account_loss(source="hub_pre_entry", force=True)
+            if result["kill_switch_activated"]:
+                return "kill_switch_active"
+            if (not result.get("authoritative_source")
+                    or result["daily_total_pnl"] is None):
+                return "account_protection_unavailable"
+            return None
+        # The configured stream account requires a registered loss manager.
+        # Other accounts retain their own tenant-scoped guard checks.
+        if (self.pnl_execution_mode in {"SHADOW", "LIVE"}
+                and str(self.settings.hub_default_tenant_id) == str(tenant_id)
+                and str(self.settings.hub_default_broker_account_id) == str(broker_account_id)):
+            return "account_protection_unavailable"
+        return None
 
     def register_legacy_risk_manager(
         self,

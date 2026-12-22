@@ -292,6 +292,10 @@ class PnLEngine:
             self._persist_snapshot(snap)
         return realized
 
+    # A booked fill owns its contract basis and realized P&L atomically.
+    # Legacy adapters still expose the independent open/close hook interface.
+    accounts_for_control_fills = True
+
     def _book_trade(self, event: TradeEvent, store: PnLStateStore) -> tuple[PnLSnapshot | None, float]:
         snap = self._find_manual_close_basis(event, store) if event.match_account_position else None
         snap = snap or self._get_or_create_snapshot(
@@ -911,6 +915,14 @@ class PnLEngine:
             for s in snaps
         )
         if not has_control:
+            # Durable snapshots carry signed, fee-adjusted contract basis.
+            # Use account MTM once, never an average across unrelated strikes.
+            if any(s.open_positions or s.realized_pnl or s.cash_flow for s in snaps):
+                if not any(s.open_positions for s in snaps):
+                    return float(sum(s.realized_pnl for s in snaps))
+                if any(s.open_positions and s.freshness_source == "trade" for s in snaps):
+                    return None
+                return self.get_current_total_pnl(tenant_id, broker_account_id, strategy_id)
             return None
         return float(sum(
             (s.control_realized_pnl or 0.0) + (s.control_open_pnl or 0.0)

@@ -91,6 +91,7 @@ class _Remainder:
     reserved: float
     strategy_id: str | None
     kind: str | None
+    turnover_bps: float = 0.0
 
 
 def _safe_float(value: object) -> Optional[float]:
@@ -180,6 +181,9 @@ class ShadowBrokerClient(BrokerClient):
         self._max_ltp_age_seconds = _parse_float_env(
             "SHADOW_MAX_LTP_AGE_SECONDS", 120.0, minimum=0.0
         )
+        self._turnover_bps = float(os.getenv("SHADOW_TURNOVER_FEE_BPS", "0"))
+        if not math.isfinite(self._turnover_bps) or not 0 <= self._turnover_bps <= 10000:
+            raise ValueError("Invalid SHADOW_TURNOVER_FEE_BPS")
         self._fee_per_order = _parse_float_env(
             "SHADOW_FEE_PER_ORDER", 0.0, minimum=0.0
         )
@@ -304,7 +308,7 @@ class ShadowBrokerClient(BrokerClient):
             fee_per_order=self._fee_per_order, lot=lot, pricing=pricing, limit=limit, stop=stop,
             triggered=False, reduce_only=request.is_exit_order, first_qty=first_qty,
             delay_ms=self._partial_delay_ms, reserved=0.0, strategy_id=request.strategy_id,
-            kind=quote.get("kind"),
+            kind=quote.get("kind"), turnover_bps=self._turnover_bps,
         )
         row = OrderStatus(
             order_id=oid, symbol=request.symbol, side=side.value, status="OPEN", order_type=kind.value,
@@ -394,7 +398,8 @@ class ShadowBrokerClient(BrokerClient):
         # Resting entry orders reserve their full unexecuted size. Exits cannot reverse.
         reserved_units = 0 if pending.reduce_only else rest
         fee = (pending.fee_per_order if not row.filled_quantity else 0.0)
-        charge = fee + qty * pending.fee_per_unit if qty else 0.0
+        turnover_rate = pending.turnover_bps / 10000
+        charge = fee + qty * (pending.fee_per_unit + price * turnover_rate) if qty else 0.0
         reserve_price = pending.limit or max(price, pending.stop or 0.0)
         try:
             added = self._requirement(row, pending, opening, price)
@@ -403,7 +408,7 @@ class ShadowBrokerClient(BrokerClient):
             logger.error("shadow_margin_unavailable error=%s", type(exc).__name__)
             return {"reason": "margin_unavailable"}
         if reserved_units:
-            reserve += rest * pending.fee_per_unit + (0 if qty else fee)
+            reserve += rest * (pending.fee_per_unit + reserve_price * turnover_rate) + (0 if qty else fee)
         previous = self._margin.get(row.symbol, 0.0)
         released = previous * min(qty, closing) / closing if closing else 0.0
         realized = 0.0
@@ -449,8 +454,9 @@ class ShadowBrokerClient(BrokerClient):
             pending.due = now + timedelta(milliseconds=pending.delay_ms)
         logger.info(
             "shadow_fill_model_applied status=%s side=%s qty=%d price=%.6f source=%s depth=%s "
-            "impact=%.6f execution_mode=SHADOW broker_call_blocked=true",
+            "impact=%.6f execution_mode=SHADOW broker_call_blocked=true fee=%.6f fee_model=%s",
             row.status, row.side, qty, price, details["price_source"], details["depth_source"], details["impact"],
+            charge, "configured" if pending.turnover_bps or pending.fee_per_order or pending.fee_per_unit else "zero",
         )
         return details
 
@@ -678,9 +684,10 @@ class ShadowBrokerClient(BrokerClient):
             else:
                 pending = _Remainder(**{**raw, "due": due, "pricing": Pricing(**raw["pricing"])})
             model = pending.pricing
-            numeric = (pending.fee_per_unit, pending.fee_per_order, pending.reserved, *asdict(model).values())
+            numeric = (pending.fee_per_unit, pending.fee_per_order, pending.reserved,
+                       pending.turnover_bps, *asdict(model).values())
             if (any(type(n) not in (float, int) or not math.isfinite(n) or n < 0 for n in numeric)
-                    or model.tick <= 0 or type(pending.triggered) is not bool
+                    or pending.turnover_bps > 10000 or model.tick <= 0 or type(pending.triggered) is not bool
                     or type(pending.reduce_only) is not bool
                     or pending.reduce_only and pending.reserved
                     or type(pending.delay_ms) is not int or not 0 <= pending.delay_ms <= 86_400_000
