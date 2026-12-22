@@ -288,7 +288,7 @@ def get_ltp_for_tokens(
 
             data = json.loads(text)
             if not isinstance(data, dict):
-                raise RuntimeError("Invalid quote response")
+                raise TypeError("Invalid quote response")
             if not data.get("status"):
                 if data.get("errorcode") == "AG8001" or any(
                     term in str(data.get("message") or "").lower()
