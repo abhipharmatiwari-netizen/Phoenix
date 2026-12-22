@@ -4048,6 +4048,10 @@ def stream_multi_instruments(
         )
         risk_manager.set_hub_exit_submitter(None)
 
+    if trade_mode in {"LIVE", "SHADOW"} and runtime_exit_hub_routing_enabled:
+        refreshed = risk_manager.refresh_flat_hub_on_startup()
+        logger.info("risk_manager.startup_flat_hub_reconciled=%s", refreshed)
+
     signal_metrics = get_signal_summary_metrics()
     try:
         signal_summary_interval_seconds = max(

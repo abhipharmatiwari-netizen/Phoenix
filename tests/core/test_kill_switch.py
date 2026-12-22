@@ -323,7 +323,7 @@ def test_unverified_hub_evidence_cannot_supply_peak(tmp_path, monkeypatch, mode,
         state_store=SimpleNamespace(get_positions=lambda _: [{"netqty": 30}] if error == "position" else []),
     )
     _patch_cached_hub_runtime(monkeypatch, runtime)
-    assert rm._load_hub_authoritative_flat_account_pnl(dt.datetime(2026, 5, 21, tzinfo=dt.timezone.utc)) is None
+    assert rm._load_hub_authoritative_flat_account_pnl(dt.datetime(2026, 5, 21, tzinfo=dt.UTC)) is None
     assert rm.daily_peak_equity == 0
 
 

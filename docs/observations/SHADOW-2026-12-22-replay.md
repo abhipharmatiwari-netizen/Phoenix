@@ -12,6 +12,8 @@ The [paired replay](../../tests/integration/test_dec22_session.py) applies the s
 | Fills and recorded 30-second option closes | 12:51:30 | Total drawdown of ₹2,631. One intercepted BUY for 30 BANKNIFTY 61900 CE units. The 13:09, 13:25, 14:02, 14:14 and 14:25 entries are denied. |
 | Restart after the first 36 fills | 13:18:19 | The realized peak survives reload. The ledger-only trip and four later entry denials match. |
 
+A separate cold start checks a flat account after the close with no incoming ticks. Startup now registers the manager and reconciles ₹−1,377.75 against that day's Hub ledger. An older state file with no peak cannot recover previously unobserved peaks from a final balance. Existing same-day peaks and trips are retained. The retrospective breach remains replay evidence.
+
 Both runs retain the same observed final ledger and ₹11,347.50 realized drawdown. The ₹2,500 drawdown limit and ₹10,000 daily loss limit remain unchanged. The price run uses the last available fresh contract close. Fifteen evaluation points lacked complete marks. It does not reconstruct the precise exchange tick of a breach or guarantee an execution price. The actual SHADOW ledger and safety state are never overwritten with simulated outcomes.
 
 ## Corrective backlog

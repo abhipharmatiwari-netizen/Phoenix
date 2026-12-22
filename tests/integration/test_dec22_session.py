@@ -1,7 +1,8 @@
 """22 December 2026 incident. Never initialize a real Hub or send a real order."""
 import csv
+import json
 import socket
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
@@ -18,8 +19,14 @@ from app.pnl.pnl_engine import PnLEngine
 from app.pnl.types import TradeEvent
 from app.risk.account_loss_guard import AccountLossGuard
 from app.risk.risk_engine import RiskEngine
+from scripts.replay.dec22_sensitivity import (
+    candidate_filters,
+    cutoff,
+    sensitivity,
+    tape,
+    trigger_comparison,
+)
 from tests.integration.parity_trace import Trace, assert_parity, paise
-from scripts.replay.dec22_sensitivity import candidate_filters, cutoff, sensitivity, tape, trigger_comparison
 
 DATA = Path(__file__).with_name("data")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -36,7 +43,7 @@ def session():
 
 def replay(mode, tmp_path, patch, *, use_bars, restart=False):
     start = time_of("09:00:00")
-    clock = SimpleNamespace(now_utc=lambda: now.astimezone(timezone.utc))
+    clock = SimpleNamespace(now_utc=lambda: now.astimezone(UTC))
     now = start
     external = Mock(side_effect=AssertionError("External request during offline replay"))
     patch.setattr(socket.socket, "connect", external)
@@ -103,6 +110,7 @@ def replay(mode, tmp_path, patch, *, use_bars, restart=False):
         return rm
 
     manager = restore()
+    assert manager.refresh_flat_hub_on_startup()
     router_guard = RiskEngine(
         pnl_engine=engine, account_loss_guard_store=guard,
         refresh_account_loss=lambda *args: HubRuntime._refresh_account_loss(hub, *args),
@@ -167,6 +175,19 @@ def replay(mode, tmp_path, patch, *, use_bars, restart=False):
         trace.record(now, "risk", realized_paise=running, unrealized_paise=paise(result["unrealized_pnl"]),
                      peak_paise=paise(result["daily_peak_equity"]), drawdown_paise=paise(result["total_drawdown"]),
                      kill_active=result["kill_switch_activated"])
+    # Reproduce an after-close backend replacement with no new market tick.
+    # The saved state can predate the corrected stream and have no peak evidence.
+    new_path = tmp_path / f"cold-{mode}-{use_bars}-{restart}.json"
+    cold = RiskManager(
+        instrument_meta={}, order_client=None, max_daily_loss=10000, max_intraday_drawdown=2500,
+        tenant_id="fixture", broker_account_id="account", state_path=str(new_path),
+    )
+    cold.current_trade_mode = mode
+    cold.set_operating_mode("HUB_AUTHORITATIVE")
+    assert cold.refresh_flat_hub_on_startup()
+    assert paise(cold.daily_realized_pnl) == -137775
+    assert cold.daily_peak_equity == 0 and not cold.kill_switch_activated
+    assert paise(json.loads(new_path.read_text())["daily_realized_pnl"]) == -137775
     external.assert_not_called()
     if use_bars:
         covers.assert_called_once()

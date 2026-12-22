@@ -6,7 +6,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 
 ## Progress on 22 December 2026
 
-**49 of 58 boxes checked.** The nine open boxes include three phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**50 of 58 boxes checked.** The eight open boxes include two phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
@@ -16,7 +16,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 | 3 · Risk | 8/8 | Matched decisions at the inspected limits and verified failure handling in isolated storage. |
 | 4 · Lifecycle | 7/7 | Verified external and virtual closes, ownership, re-entry and end-of-day recovery in paired database tests. |
 | 5 · Execution model | 4/4 | Replayed price eligibility, size, margin and timing across restarts. Market observation continues in Phase 8. |
-| 6 · Comparison | 4/5 | Paired historical risk and CI step implemented. Await hosted CI verification. |
+| 6 · Comparison | 5/5 | Paired CI gate passed with 48 historical fills. Market verification continues in Phase 8. |
 | 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
 | 8 · Release | 1/7 | Historical replay, staging, rollback and market observation |
 
@@ -104,7 +104,8 @@ A checked box records a verified result within the stated scope. Leave partial w
   - The [comparator](../tests/integration/parity_trace.py) checks typed synthetic events from the order, EMA20 and [risk replays](../tests/integration/test_shadow_live_parity.py). It preserves elapsed time and repeated order identity. Comparing a fully regenerated historical session in CI remains open.
 - [x] Deliberately vary fill prices and attribute the resulting differences.
   - With zero fees the same 30-unit short earned ₹300 at matched prices. A ₹0.25 higher exit reduced P&L by ₹7.50. A ₹0.05 adverse tick on each side reduced it by ₹3. The order sequence, contract and quantity matched.
-- [ ] **Phase gate** — Run in CI, reject unexplained differences and assert zero external order calls.
+- [x] **Phase gate** — Run in CI, reject unexplained differences and assert zero external order calls.
+  - The dedicated comparison step passed on Python 3.11 and 3.12 in [GitHub Actions](https://github.com/abhipharmatiwari-netizen/Phoenix/actions/runs/51032382557). Repository-wide lint and dependency audit failures remain separate release concerns.
   - The [22 December replay](observations/SHADOW-2026-12-22-replay.md) covers all 48 observed fills, intraday prices, missing marks, a manager restart and the first detected trip in each mode. The [CI step](../.github/workflows/ci.yml) runs the historical test with the paired strategy, lifecycle, execution and safety suites. Raw tick and indicator regeneration remain limited by the retained data.
 
 ## Phase 7 · Operator visibility

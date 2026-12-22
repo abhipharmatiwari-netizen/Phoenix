@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Any, Tuple
-from datetime import datetime, timezone, timedelta, date
+from datetime import UTC, date, datetime, timedelta, timezone
 from app.core.amounts import amount_at_least
 from app.core.dashboard_bus import dashboard_bus
 from app.core.identifiers import BrokerAccountId, TenantId
@@ -534,8 +534,8 @@ class RiskDecision:
 @dataclass(frozen=True)
 class _AuthoritativeAccountPnL:
     realized_pnl: float
-    unrealized_pnl: Optional[float]
-    total_pnl: Optional[float]
+    unrealized_pnl: float | None
+    total_pnl: float | None
     source: str
     # The verified intraday owner, contract and signed broker units.
     exit_legs: tuple[tuple[str, str, int], ...] = ()
@@ -3046,8 +3046,8 @@ class RiskManager:
         return True
 
     def _load_hub_authoritative_flat_account_pnl(
-        self, now: Optional[datetime] = None,
-    ) -> Optional[_AuthoritativeAccountPnL]:
+        self, now: datetime | None = None,
+    ) -> _AuthoritativeAccountPnL | None:
         """Read the mode-scoped ledger, including realized gains while other legs remain open."""
         mode = str(self.current_trade_mode or "").strip().upper()
         if mode not in {"LIVE", "SHADOW"}:
@@ -3126,7 +3126,7 @@ class RiskManager:
             return None
         # The same read supplies realized P&L and per-contract cost basis.
         # Never sum the account seed mark and the per-strategy marks.
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         today = now.astimezone(IST).date()
         basis = []
         realized = 0.0
@@ -3140,9 +3140,8 @@ class RiskManager:
                 if positions or snap.session_date is None or snap.session_date > today:
                     return None
                 continue
-            if getattr(snap, "net_open_qty", 0) or getattr(snap, "control_open_qty", 0):
-                if not positions:
-                    return None
+            if not positions and (getattr(snap, "net_open_qty", 0) or getattr(snap, "control_open_qty", 0)):
+                return None
             have_session = True
             realized += float(snap.realized_pnl)
             basis.extend((str(snap.key.strategy_id), contract, leg) for contract, leg in positions.items())
@@ -3195,6 +3194,16 @@ class RiskManager:
                 reason="KILL_SWITCH_ACCOUNT_LOSS",
             ):
                 logger.error("risk_manager.hub_loss_exit_unconfirmed: reconcile contract=%s", symbol)
+
+    def refresh_flat_hub_on_startup(self) -> bool:
+        """Register the stream and recover a flat ledger even if ticks have stopped."""
+        self._publish_legacy_kill_switch_state_to_hub()
+        now = datetime.now(UTC)
+        snapshot = self._load_hub_authoritative_flat_account_pnl(now)
+        if snapshot is None or snapshot.source != "hub_pnl_engine_flat_account":
+            return False
+        result = self.evaluate_account_loss(now=now, source="hub_startup", force=True)
+        return result.get("authoritative_source") == "hub_pnl_engine_flat_account"
 
     def evaluate_account_loss(
         self,
@@ -3394,7 +3403,8 @@ class RiskManager:
                     logger.error("Kill-switch square-off failed: %s", exc)
             self._persist_state()
         elif state_changed:
-            self._persist_state(force=realized_peak > prior_realized_peak or total_peak > prior_total_peak)
+            self._persist_state(force=source == "hub_startup" or realized_peak > prior_realized_peak
+                                or total_peak > prior_total_peak)
         # Do not synchronously call the order bridge from inside the router.
         # A pre-entry trip is already latched. Dispatch on the next stream cycle.
         if (should_activate and self.kill_switch_square_off_open_positions and not has_open_positions
