@@ -722,7 +722,7 @@ class AccountRunner:
             if mark is None and source == "future_quote":
                 # A tick can land between the batch timestamp and this lookup.
                 # Re-read once against the current clock, never extend the age limit.
-                as_of = datetime.now(timezone.utc)
+                as_of = datetime.now(UTC)
                 mark, source = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=as_of)
             if mark is None:
                 unavailable_marks += 1

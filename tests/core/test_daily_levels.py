@@ -1,7 +1,7 @@
 import importlib
 import json
 import types
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -75,7 +75,7 @@ def test_daily_levels_fetch_uses_proxy_aware_angel_connection(monkeypatch):
 
     class FixedClock:
         def now_utc(self):
-            return datetime(2026, 6, 4, tzinfo=timezone.utc)
+            return datetime(2026, 6, 4, tzinfo=UTC)
 
     def fake_make_connection():
         requests.append({"connection": "proxy-aware"})
@@ -112,7 +112,7 @@ def test_daily_levels_fetch_uses_proxy_aware_angel_connection(monkeypatch):
 def test_refresh_only_missing_index_and_retain_success(monkeypatch):
     mod = importlib.import_module(MODULE_PATH)
     cache = mod.DailyLevelsCache(None)
-    indices = [dict(label=label, token=token, exchange="NSE")
+    indices = [{"label": label, "token": token, "exchange": "NSE"}
                for token, label in enumerate(["NIFTY_IDX", "BANKNIFTY_IDX"], start=1)]
     attempts = []
     level = mod.DailyLevels(date(2026, 12, 16), 4, 1, 3, 2)
@@ -153,7 +153,7 @@ def test_retry_only_throttle_and_ignore_incomplete_daily_candle(monkeypatch, cod
 
     monkeypatch.setattr(mod, "_make_angel_connection", connect)
     monkeypatch.setattr(mod.rate_limiter, "acquire", calls.append)
-    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=lambda: {}))
+    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=dict))
     result = cache._fetch_last_daily_candle(
         exch_seg="NSE", token="1", from_date=date(2026, 6, 1), to_date=date(2026, 6, 4),
     )
@@ -183,7 +183,7 @@ def test_daily_transient_failure_then_success(monkeypatch, error):
         )
     monkeypatch.setattr(mod.rate_limiter, "acquire", lambda _: None)
     monkeypatch.setattr(mod, "_make_angel_connection", connection)
-    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=lambda: {}))
+    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=dict))
     result = cache._fetch_last_daily_candle(
         exch_seg="NSE", token="1", from_date=date(2026, 6, 1), to_date=date(2026, 6, 4),
     )
@@ -192,10 +192,10 @@ def test_daily_transient_failure_then_success(monkeypatch, error):
 
 def test_daily_levels_are_unavailable_after_ist_midnight(monkeypatch):
     mod = importlib.import_module(MODULE_PATH)
-    now = datetime(2026, 12, 22, 18, 29, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 22, 18, 29, tzinfo=UTC)
     cache = mod.DailyLevelsCache(None, clock=types.SimpleNamespace(now_utc=lambda: now))
     monkeypatch.setattr(cache, "_fetch_last_daily_candle", lambda **kw: mod.DailyLevels(date(2026, 12, 21), 4, 1, 3, 2))
-    assert cache.refresh_for_instruments([dict(label="NIFTY_IDX", token=1, exchange="NSE")])
+    assert cache.refresh_for_instruments([{"label": "NIFTY_IDX", "token": 1, "exchange": "NSE"}])
     assert cache.coverage()["missing"] == 0
     now = now.replace(minute=30)
     assert cache.coverage()["missing"] == 1 and cache.get_for_label("NIFTY_IDX") is None
