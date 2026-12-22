@@ -24,6 +24,9 @@ WEB = "phoenix-v9-web"
 RULES = {
     "Admin dashboard checks returned HTTP 401": r"/admin/.*\b401\b",
     "Network timeout while fetching market quotes": r"quote fetch failed.*timed out",
+    "Indicator reset after a missing interval": r"Resetting indicator state.*stale_gap",
+    "Future-dated valuation rejected": r"mark\.unavailable:.*reason=future_quote",
+    "Incomplete daily reference levels": r"daily_reference_levels_incomplete|Historical fetch failed for",
     "Flat-position recovery after exits": r"broker-flat position-authority auto-recovery cleared",
     "System trailing exits used the ownership bypass": r"ORDER_POSITION_OWNERSHIP_BYPASS.*position_trailing_lock",
     "Position trailing lock submitted protective exits": r"POSITION_TRAILING_LOCK_EXIT_SUBMITTED",
@@ -104,6 +107,15 @@ def classify(lines, source, start, end):
             continue
         totals["lines"] += 1
         if source == "backend":
+            if "position.exit_flat_confirmed" in msg:
+                confirmed = re.search(r"\bcount=(\d+)", msg)
+                if confirmed:
+                    totals["confirmed"] += int(confirmed[1])
+            if "ENTRY_BLOCKED_COOLOFF" in msg and "[WARNING]" in msg:
+                totals["cooldowns"] += 1
+                continue
+            if "universe.quote_recovered" in msg:
+                totals["quote_recoveries"] += 1
             if "SIGNAL_SUMMARY" in msg:
                 # Anchoring at the word boundary excludes totals_fired, etc.
                 for field, value in re.findall(r"\b(checked|fired|orders_submitted|orders_blocked)=(\d+)", msg):
@@ -157,7 +169,14 @@ def review(start, end, now, *, closing=False):
                 flag(f"Container restart or incomplete {source} logs")
             data = run(["docker", "logs", "--timestamps", "--since", start.isoformat(), "--until", end.isoformat(), container])
             hits, events = classify((data[0] + "\n" + data[1]).splitlines(), source, start, end)
-            observations.update({k if source == "backend" else f"{source} {k}": v for k, v in hits.items()})
+            for code, occurrence in hits.items():
+                if source == "nginx" and code == "Admin dashboard checks returned HTTP 401":
+                    # The same request traverses nginx and the backend BFF.
+                    # Preserve both observations without filing two incidents.
+                    counts["nginx_401"] += occurrence["count"]
+                    observations.setdefault(code, occurrence)
+                else:
+                    observations[code if source == "backend" else f"{source} {code}"] = occurrence
             counts.update(events)
         except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
             flag(f"Unable to review {source} logs")
@@ -259,6 +278,9 @@ def document(day, windows, links):
         f"{totals['orders_submitted']} strategy submissions, {totals['orders_blocked']} strategy blocks, "
         f"{totals['trailing']} trailing exits, {totals['submissions']} placements, {totals['fills']} fill slices, "
         f"{totals['fallback']} fills using LTP and {totals['rejections']} immediate rejections.", "",
+        f"Additional observations include {totals['confirmed']} verified flat exit confirmations, "
+        f"{totals['cooldowns']} EMA20 cooldown blocks, {totals['quote_recoveries']} recovered quote batches "
+        f"and {totals['nginx_401']} nginx 401 log lines. HTTP counts from different layers can overlap.", "",
         "Times are IST. The opening check includes five pre-open minutes. Counts describe log events. "
         "One terminal trade can include several fills. Ledger figures are cumulative from 09:00 and allow "
         "three minutes for reconciliation during the session. A dash means the snapshot was unavailable.", "",
