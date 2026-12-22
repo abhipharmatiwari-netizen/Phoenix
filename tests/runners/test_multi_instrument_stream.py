@@ -1,20 +1,19 @@
-from datetime import datetime, timezone, timedelta
-
 import asyncio
 import importlib
 import json
 import logging
 import threading
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from app.core.indicators_engine import Candle, GapBackfillRequest
+from app.core.daily_levels import DailyLevels
+from app.core.indicators_engine import Candle, GapBackfillRequest, MultiInstrumentIndicatorEngine
+from app.core.instrument_control import InstrumentController
 from app.core.maintenance import MaintenanceManager
 from app.core.signal_metrics import get_labeled_metrics
 from app.runners import multi_instrument_stream as mis
-from app.core.indicators_engine import MultiInstrumentIndicatorEngine
-from app.core.instrument_control import InstrumentController
 
 
 def test_import_module_succeeds():
@@ -1187,3 +1186,28 @@ def test_validate_required_strategy_attachments_allows_duplicate_strategy_rows(c
 
     assert missing == []
     assert caplog.records == []
+
+
+def test_daily_levels_startup_and_manual_refresh_share_unfiltered_universe(monkeypatch):
+    indices = ["NIFTY_IDX", "BANKNIFTY_IDX", "FINNIFTY_IDX", "SENSEX_IDX", "MIDCPNIFTY_IDX"]
+    full = [{"label": label, "token": str(n), "kind": "UNDERLYING", "exchange": "NSE"}
+            for n, label in enumerate(indices, 1)]
+    full.append({"label": "NIFTY_CE_100", "kind": "OPTION"})
+    monkeypatch.setattr(mis, "_daily_levels_state", {"instruments": full, "cache": None})
+    calls = []
+
+    def fetch(_self, *, token, **_kwargs):
+        calls.append(token)
+        if token == "3" and calls.count(token) == 1:
+            return None
+        return DailyLevels(date(2026, 12, 21), 4, 1, 3, 2)
+
+    monkeypatch.setattr(mis.DailyLevelsCache, "_fetch_last_daily_candle", fetch)
+    cache = mis._initialize_daily_levels(None)
+    assert calls == ["1", "2", "3", "4", "5"]
+    assert mis.daily_levels_coverage() == {"required": 5, "available": 4, "missing": 1}
+    assert mis.refresh_daily_levels_cache()
+    assert calls[-1] == "3" and len(calls) == 6
+    assert cache.coverage() == {"required": 5, "available": 5, "missing": 0}
+    assert mis.refresh_daily_levels_cache()
+    assert len(calls) == 6
