@@ -559,17 +559,12 @@ def _resolve_reference_price(order_req: OrderRequest) -> Optional[float]:
             return float(order_req.stop_price)
     except (TypeError, ValueError):
         pass
-    meta = dashboard_bus.resolve_instrument_meta(
-        symbol=order_req.symbol,
-        token=order_req.symbol_token,
+    # Read contract identity, price and timestamp under one mapping lock.
+    # A historical bar or an obsolete ATM alias cannot price an entry.
+    price, _ = dashboard_bus.get_fresh_contract_price(
+        symbol=order_req.symbol, token=order_req.symbol_token, as_of=datetime.now(timezone.utc),
     )
-    label = meta.get("label") if meta else None
-    if not label:
-        return None
-    ltp = dashboard_bus.get_last_price(label)
-    if ltp is None or ltp <= 0:
-        return None
-    return float(ltp)
+    return price
 
 
 # Preflight lots-based quantities into broker quantities.
@@ -582,6 +577,14 @@ def _preflight_order_quantity(
         return False, "lot_size_missing", lots, None, None, underlying
     if lots is None:
         return False, "invalid_lots", None, lot_size, None, underlying
+    if order_req.broker_unit_exit:
+        if not order_req.is_exit_order or not order_req.require_position_evidence:
+            return False, "invalid_broker_unit_exit", None, lot_size, None, underlying
+        # The risk manager supplied the position size in units. Resolve the
+        # lot size only once so a contract refresh cannot change it mid-conversion.
+        lots, remainder = divmod(lots, lot_size)
+        if remainder:
+            return False, "quantity_not_multiple_of_lot_size", None, lot_size, None, underlying
     broker_qty = lots * lot_size
     if broker_qty <= 0 or broker_qty % lot_size != 0:
         return False, "quantity_not_multiple_of_lot_size", lots, lot_size, broker_qty, underlying
@@ -1574,7 +1577,7 @@ class OrderRouter:
                     max_open_lots=max_open_lots,
                 )
 
-        order_req_exec = replace(order_req_for_exec, quantity=int(broker_qty))
+        order_req_exec = replace(order_req_for_exec, quantity=int(broker_qty), broker_unit_exit=False)
 
         if is_exit_order:
             reducible_qty, matched_position = _reducible_position_quantity(

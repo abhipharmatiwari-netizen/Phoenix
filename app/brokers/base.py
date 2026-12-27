@@ -81,6 +81,9 @@ class OrderRequest:
     # Set by the router when reserving a submission. A recovered request may
     # only be dispatched by a runner in the original execution mode.
     origin_execution_mode: Optional[str] = None
+    # Transient router input. Risk-manager exits already carry broker units.
+    # Consumed before interceptors, outbox persistence and adapter dispatch.
+    broker_unit_exit: bool = False
 
     @property
     def is_exit_order(self) -> bool:

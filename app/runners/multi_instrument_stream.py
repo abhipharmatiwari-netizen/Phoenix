@@ -3986,7 +3986,7 @@ def stream_multi_instruments(
             side_norm = str(side or "").upper()
             if side_norm not in {"BUY", "SELL"}:
                 return False
-            if int(quantity or 0) <= 0:
+            if type(quantity) is not int or quantity <= 0:
                 return False
 
             strategy_name_raw = str(strategy_name or "").strip()
@@ -4006,6 +4006,10 @@ def stream_multi_instruments(
                 stop_price=None,
                 tag=submit_tag or "RUNTIME_EXIT",
                 purpose=OrderPurpose.EXIT,
+                broker_unit_exit=True,
+                require_position_evidence=True,
+                origin_execution_mode=trade_mode.upper(),
+                exit_reason=reason or submit_tag,
                 exchange=str(exchange or "").strip() or None,
                 symbol_token=str(symboltoken or "").strip() or None,
             )

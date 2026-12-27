@@ -93,7 +93,7 @@ async def test_router_resizes_quantity_before_risk_reject(monkeypatch):
         "resolve_instrument_meta",
         lambda **_k: {"lot_size": 75, "label": "NIFTY_ATM_CE_25750"},
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 7000.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (7000.0, "fixture"))
 
     runner = _Runner()
     router = mod.OrderRouter(
@@ -182,7 +182,7 @@ async def test_router_skips_auto_resize_when_toggle_disabled(monkeypatch):
         "resolve_instrument_meta",
         lambda **_k: {"lot_size": 75, "label": "NIFTY_ATM_CE_25750"},
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 7000.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (7000.0, "fixture"))
     monkeypatch.setattr(
         mod,
         "get_settings",
@@ -423,7 +423,7 @@ async def test_router_idempotency_replays_completed_response_without_second_brok
         "resolve_instrument_meta",
         lambda **_k: {"lot_size": 1, "label": "NIFTY_ATM_CE_25750"},
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 7000.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (7000.0, "fixture"))
     monkeypatch.setattr(
         mod,
         "get_runtime_settings",
@@ -518,7 +518,7 @@ async def test_router_idempotency_suppresses_parallel_duplicate_submit(monkeypat
         "resolve_instrument_meta",
         lambda **_k: {"lot_size": 1, "label": "NIFTY_ATM_CE_25750"},
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 7000.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (7000.0, "fixture"))
     monkeypatch.setattr(
         mod,
         "get_runtime_settings",
@@ -568,9 +568,11 @@ async def test_router_idempotency_suppresses_parallel_duplicate_submit(monkeypat
 
 
 @pytest.mark.anyio
-async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
+@pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
+@pytest.mark.parametrize("units,held,expected", [(False, 30, 30), (True, 30, 30), (True, 60, 30)])
+async def test_exit_quantity_is_clamped_only_when_oversized(monkeypatch, mode, units, held, expected, caplog):
     mod = importlib.import_module(MODULE_PATH)
-    monkeypatch.setenv("TRADE_MODE", "LIVE")
+    monkeypatch.setenv("TRADE_MODE", mode)
     monkeypatch.setattr(
         mod.dashboard_bus,
         "resolve_instrument_meta",
@@ -580,7 +582,7 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
             "label": "BANKNIFTY_ATM_PE_53200",
         },
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 700.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (700.0, "fixture"))
 
     class _Runner:
         is_running = True
@@ -613,7 +615,9 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
             return [
                 Position(
                     symbol="BANKNIFTY30JUN2653200PE",
-                    quantity=30,
+                    quantity=held,
+                    execution_mode=mode,
+                    virtual=mode == "SHADOW",
                     avg_price=979.0,
                     product_type=ProductType.INTRADAY,
                 )
@@ -625,6 +629,7 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
     from app.orders.order_outbox import InMemoryOrderSubmissionOutbox
 
     runner = _Runner()
+    runner.runtime_mode = mode
     router = mod.OrderRouter(
         hub=_Hub(runner),
         capital_engine=None,
@@ -644,6 +649,10 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
         purpose=OrderPurpose.EXIT,
         tag="KILL_SWITCH_EXIT",
         symbol_token="75559",
+        broker_unit_exit=units,
+        require_position_evidence=True,
+        origin_execution_mode=mode,
+        exit_reason="KILL_SWITCH_ACCOUNT_LOSS",
     )
 
     _hub_order_id, response = await router.submit_order(
@@ -655,8 +664,11 @@ async def test_live_exit_quantity_is_clamped_to_reducible_position(monkeypatch):
 
     assert response.status == "SUCCESS"
     assert runner.last_order_req is not None
-    assert int(runner.last_order_req.quantity) == 30
-    assert int(response.requested_quantity or 0) == 30
+    assert int(runner.last_order_req.quantity) == expected
+    assert int(response.requested_quantity or 0) == expected
+    assert runner.last_order_req.broker_unit_exit is False
+    assert runner.last_order_req.exit_reason == "KILL_SWITCH_ACCOUNT_LOSS"
+    assert ("ORDER_EXIT_QTY_CLAMPED_TO_POSITION" in caplog.text) is (not units)
 
 
 @pytest.mark.anyio
@@ -686,7 +698,7 @@ async def test_entry_lots_are_capped_before_submission(monkeypatch, mode, positi
             "label": "NIFTY_ATM_PE_25750",
         },
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 100.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (100.0, "fixture"))
 
     class _Runner:
         is_running = True
@@ -777,3 +789,54 @@ async def test_entry_lots_are_capped_before_submission(monkeypatch, mode, positi
     assert runner.last_order_req.strategy_context["position_qty"] == 1
     assert runner.last_order_req.strategy_context["requested_position_qty"] == 2
     assert runner.last_order_req.strategy_context["lot_cap_reason"] == "max_lots_per_trade"
+
+
+@pytest.mark.parametrize("size,units,lots", [(30, 30, 1), (65, 130, 2), (65, 64, None)])
+def test_runtime_exit_preflight_requires_exact_whole_lots(monkeypatch, size, units, lots):
+    mod = importlib.import_module(MODULE_PATH)
+    monkeypatch.setattr(mod, "_resolve_lot_size", lambda req: (size, "fixture"))
+    req = OrderRequest(
+        symbol="FIXTURE", quantity=units, side=OrderSide.BUY, order_type=OrderType.MARKET,
+        product_type=ProductType.INTRADAY, time_in_force=TimeInForce.DAY,
+        purpose=OrderPurpose.EXIT, broker_unit_exit=True, require_position_evidence=True,
+    )
+    ok, _, actual_lots, _, broker_qty, _ = mod._preflight_order_quantity(req)
+    assert ok == (lots is not None)
+    assert actual_lots == lots
+    assert broker_qty == (units if ok else None)
+    req.require_position_evidence = False
+    assert not mod._preflight_order_quantity(req)[0]
+    req.require_position_evidence = True
+    req.purpose = OrderPurpose.ENTRY
+    assert not mod._preflight_order_quantity(req)[0]
+
+
+def test_capital_reference_requires_current_contract_even_after_label_roll(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.dashboard_bus import DashboardBus
+
+    mod = importlib.import_module(MODULE_PATH)
+    bus = DashboardBus()
+    monkeypatch.setattr(mod, "dashboard_bus", bus)
+    symbol = "NIFTY29DEC2625400CE"
+    req = OrderRequest(
+        symbol=symbol, symbol_token="42", quantity=1, side=OrderSide.SELL, order_type=OrderType.MARKET,
+        product_type=ProductType.INTRADAY, time_in_force=TimeInForce.DAY,
+    )
+    now = datetime.now(UTC)
+    bus.set_instrument_meta({"ATM": {"symbol": symbol, "token": "42"}})
+    assert mod._resolve_reference_price(req) is None
+    for age in [3600, -3600]:
+        bus.record_tick("ATM", 100, now - timedelta(seconds=age))
+        assert mod._resolve_reference_price(req) is None
+    bus.record_tick("ATM", 100, now)
+    assert mod._resolve_reference_price(req) == 100
+    req.symbol_token = "43"
+    assert mod._resolve_reference_price(req) is None
+    req.symbol_token = "42"
+    bus.set_instrument_meta({"ATM": {"symbol": "OTHER", "token": "43"}})
+    bus.record_tick("ATM", 101, now)
+    assert mod._resolve_reference_price(req) is None
+    req.stop_price = 99
+    assert mod._resolve_reference_price(req) == 99

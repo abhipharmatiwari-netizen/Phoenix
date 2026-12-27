@@ -91,7 +91,7 @@ def _patch_router_basics(monkeypatch, mod) -> None:
         "resolve_instrument_meta",
         lambda **_k: {"lot_size": 1, "label": "NIFTY_ATM_CE_25750"},
     )
-    monkeypatch.setattr(mod.dashboard_bus, "get_last_price", lambda _label: 7000.0)
+    monkeypatch.setattr(mod.dashboard_bus, "get_fresh_contract_price", lambda **_k: (7000.0, "fixture"))
     monkeypatch.setattr(
         mod,
         "get_runtime_settings",
