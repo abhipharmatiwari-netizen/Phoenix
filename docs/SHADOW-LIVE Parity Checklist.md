@@ -1,12 +1,12 @@
 # Phoenix SHADOW and LIVE parity checklist
 
-[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 22 December 2026
+[Roadmap](<SHADOW-LIVE Parity Roadmap.md>) · [GitHub #406](https://github.com/abhipharmatiwari-netizen/Phoenix/issues/406) · 27 December 2026
 
 A checked box records a verified result within the stated scope. Leave partial work unchecked. Check a phase gate only after its tasks pass together. For each update, add the test or sanitized observation to the evidence log. Local tests do not authorize deployment.
 
-## Progress on 22 December 2026
+## Progress on 27 December 2026
 
-**52 of 58 boxes checked.** The six open boxes include two phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
+**53 of 58 boxes checked.** The five open boxes include two phase gates. The counts track verification tasks of different sizes and do not estimate effort remaining.
 
 | Phase | Checked | Next evidence needed |
 | --- | ---: | --- |
@@ -17,7 +17,7 @@ A checked box records a verified result within the stated scope. Leave partial w
 | 4 · Lifecycle | 7/7 | Verified external and virtual closes, ownership, re-entry and end-of-day recovery in paired database tests. |
 | 5 · Execution model | 4/4 | Replayed price eligibility, size, margin and timing across restarts. Market observation continues in Phase 8. |
 | 6 · Comparison | 5/5 | Paired CI gate passed with 48 historical fills. Market verification continues in Phase 8. |
-| 7 · Operator visibility | 1/3 | Console and ledger reconciliation |
+| 7 · Operator visibility | 2/3 | Console and ledger reconciliation |
 | 8 · Release | 3/7 | Staging, rollback and market observation |
 
 ## Phase 0 · Baseline
@@ -111,8 +111,10 @@ A checked box records a verified result within the stated scope. Leave partial w
 ## Phase 7 · Operator visibility
 
 - [x] Display unavailable marks and a count in SHADOW heartbeat logs. Emit explicit routing and recovery conflicts.
-- [ ] Show process and account modes, actual destination, quote source and age, valuation status, P&L, peaks, effective limits, rejection and exit reasons in the console.
+- [x] Show process and account modes, actual destination, quote source and age, valuation status, P&L, peaks, effective limits, rejection and exit reasons in the console.
 - [ ] **Phase gate** — Reconcile dashboard, logs and ledger. Audit test reports and diagnostics for secrets and private account information.
+
+The [23–24 December investigation](observations/SHADOW-2026-12-23-24-investigation.md) records the console tests and historical ledger checks. The remaining gate needs a comparison against the deployed console.
 
 ## Phase 8 · Validation and release
 
