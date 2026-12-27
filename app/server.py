@@ -1490,6 +1490,23 @@ async def admin_health_summary(ctx: AdminContext = Depends(get_admin_context)) -
     return _build_docker_health_summary()
 
 
+@app.get("/admin/execution-evidence")
+def account_execution_evidence(
+    ctx: AdminContext = Depends(get_admin_context),
+    tenant: TenantContext = Depends(get_tenant_context),
+):
+    from app.dashboard.execution_evidence import execution_evidence
+
+    ctx.require_role(AdminRole.READONLY)
+    if not get_hub_runtime.cache_info().currsize:
+        return JSONResponse({"detail": "Runtime unavailable"}, status_code=503,
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse(
+        execution_evidence(get_hub_runtime(), dashboard_bus, ctx, tenant.tenant_id),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/dashboard/status")
 async def dashboard_status() -> dict:
     """Dashboard status contract. Overall status follows readiness blockers."""

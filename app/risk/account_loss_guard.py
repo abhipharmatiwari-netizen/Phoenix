@@ -21,6 +21,9 @@ class AccountLossSnapshot:
     kill_switch_activated: bool
     source: str
     updated_at: datetime
+    execution_mode: str | None = None
+    realized_peak: float | None = None
+    total_peak: float | None = None
 
 
 class AccountLossGuard:
@@ -52,6 +55,9 @@ class AccountLossGuard:
         max_intraday_drawdown: float = 0.0,
         kill_switch_activated: bool,
         source: str,
+        execution_mode: str | None = None,
+        realized_peak: float | None = None,
+        total_peak: float | None = None,
     ) -> Optional[AccountLossSnapshot]:
         key = self._key(tenant_id, broker_account_id)
         if key is None:
@@ -77,6 +83,9 @@ class AccountLossGuard:
             kill_switch_activated=bool(kill_switch_activated),
             source=str(source or "").strip() or "unspecified",
             updated_at=datetime.now(timezone.utc),
+            execution_mode=execution_mode,
+            realized_peak=realized_peak,
+            total_peak=total_peak,
         )
         with self._lock:
             self._snapshots[key] = snapshot

@@ -881,6 +881,12 @@ export const DefaultService = {
 };
 
 export const AdminService = {
+  getExecutionEvidence() {
+    return request<import('../components/health/ExecutionEvidence').ExecutionReport>({
+      path: bffPath('/admin/execution-evidence'), includeTenantHeader: true,
+    });
+  },
+
   listTenants(): Promise<ListTenantsResponse> {
     return request<ListTenantsResponse>({ path: bffPath('/admin/tenants') });
   },

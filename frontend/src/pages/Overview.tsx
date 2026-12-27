@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdminService, createDashboardWebSocketUrl, DefaultService, OperatorHealthSummaryResponse } from '../client';
+import ExecutionEvidence, { ExecutionReport } from '../components/health/ExecutionEvidence';
 import LoadingSpinner from '../components/shared/LoadingSpinner';
 import StatusBadge from '../components/shared/StatusBadge';
 import { useWebSocket } from '../hooks/useWebSocket';
@@ -15,6 +16,7 @@ import {
 
 const Overview: React.FC = () => {
   const [healthEnvelope, setHealthEnvelope] = useState<OperatorHealthSummaryResponse | null>(null);
+  const [report, setReport] = useState<ExecutionReport | null>(null);
   const [strategyCount, setStrategyCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -25,10 +27,12 @@ const Overview: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [health, strategies] = await Promise.all([
+      const [health, strategies, evidence] = await Promise.all([
         DefaultService.getOperatorHealthSummary(),
         AdminService.getStrategies().catch(() => ({ strategies: {} })),
+        AdminService.getExecutionEvidence().catch(() => null),
       ]);
+      setReport(health.source === 'admin' ? evidence : null);
       setHealthEnvelope(health);
       const rawStrategies = strategies.strategies;
       setStrategyCount(
@@ -39,6 +43,7 @@ const Overview: React.FC = () => {
             : 0,
       );
     } catch (err) {
+      setReport(null);
       setError(err instanceof Error ? err.message : 'Failed to load overview');
     } finally {
       setLoading(false);
@@ -60,7 +65,6 @@ const Overview: React.FC = () => {
     .map((item) => item.last_sync_ts)
     .filter(Boolean) as string[];
   const newestSync = syncAges.sort().slice(-1)[0];
-  const pnl = dashboard?.pnl;
   const activeStrategies = useMemo(() => {
     const selected = dashboard?.strategy_selection || [];
     const all = new Set<string>();
@@ -115,11 +119,11 @@ const Overview: React.FC = () => {
             <Metric title="Backend Health" value={health?.status || 'Unknown'} status={healthStatus === 'healthy' ? 'ok' : healthStatus === 'blocked' ? 'error' : 'unknown'} />
             <Metric title="Dashboard Freshness" value={dashboard?.timestamp ? formatAge(dashboard.timestamp) : 'Unknown'} status={dashboardFresh && !websocketStale ? 'ok' : 'error'} />
             <Metric title="Broker Sync Age" value={newestSync ? formatAge(newestSync) : 'Unknown'} status={brokerStaleCount > 0 ? 'error' : newestSync ? 'ok' : 'unknown'} />
-            <Metric title="Quote Freshness" value={dashboard?.instruments?.[0]?.tick_time ? formatAge(dashboard.instruments[0].tick_time) : 'Unknown'} status={dashboard?.instruments?.[0]?.tick_time && isFreshTimestamp(dashboard.instruments[0].tick_time, 20_000) ? 'ok' : 'unknown'} />
             <Metric title="Active Strategies" value={String(activeStrategies)} status={activeStrategies > 0 ? 'ok' : 'unknown'} />
             <Metric title="Account Count" value={String(health?.tracked_account_count ?? 'Unknown')} status={health?.tracked_account_count ? 'ok' : 'unknown'} />
-            <Metric title="Current PnL" value={pnl ? `Realized ${formatMoney(pnl.realized)} / Open ${formatMoney(pnl.open)}` : 'Unknown'} status={pnl ? (pnl.invalid_marks_count ? 'warning' : 'ok') : 'unknown'} />
           </div>
+
+          <ExecutionEvidence report={report} />
 
           <section className="evidence-panel">
             <h2>Block Reasons</h2>
@@ -157,10 +161,6 @@ function Metric({
 
 function isDashboardSnapshot(value: unknown): value is DashboardSnapshot {
   return Boolean(value && typeof value === 'object' && 'timestamp' in value);
-}
-
-function formatMoney(value: number): string {
-  return value.toLocaleString('en-IN', { maximumFractionDigits: 0 });
 }
 
 export default Overview;

@@ -881,7 +881,13 @@ class RiskManager:
             max_daily_loss = self.max_daily_loss
             max_intraday_drawdown = self.max_intraday_drawdown
             kill_switch_activated = self.kill_switch_activated
+            execution_mode = self.current_trade_mode
+            realized_peak = self.daily_peak_equity
+            total_peak = self.daily_peak_total_pnl
         account_loss_guard.update_snapshot(
+            execution_mode=execution_mode,
+            realized_peak=realized_peak,
+            total_peak=total_peak,
             tenant_id=self.tenant_id,
             broker_account_id=self.broker_account_id,
             realized_pnl=realized_pnl,

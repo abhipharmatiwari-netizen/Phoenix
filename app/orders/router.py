@@ -43,6 +43,7 @@ from app.core.identifiers import (
 )
 from app.core.lot_size import lot_size_for_symbol_optional
 from app.core.logging_utils import log_event
+from app.orders.decision_summary import DecisionSummary
 from app.core.strategy_config_loader import load_strategy_env_from_yaml
 from app.data.bq_persister import insert_order_record, insert_trade_record
 from app.data.trade_records import (
@@ -655,6 +656,7 @@ class OrderRouter:
         )
         self._idempotency_store = idempotency_store or InMemoryOrderIdempotencyStore()
         self._submission_outbox = submission_outbox or build_order_submission_outbox()
+        self.decision_summary = DecisionSummary()
         self._last_recovery_summary: dict[str, Any] = {}
         self._startup_recovery_block_new_entries = False
         self._startup_recovery_reason: Optional[str] = None
@@ -1301,6 +1303,10 @@ class OrderRouter:
                 reason=reason,
                 summary=dict(self._last_recovery_summary),
             )
+            self.decision_summary.record(
+                tenant_id, broker_account_id, order_req.origin_execution_mode or self._process_mode,
+                rejection="startup_recovery_degraded",
+            )
             return (
                 hub_order_id,
                 OrderResponse(
@@ -1327,8 +1333,16 @@ class OrderRouter:
         request_id = hub_order_id
         idempotency_claimed = False
 
+        runner_mode = None
+
         def _finalize_response(response: OrderResponse) -> Tuple[str, OrderResponse]:
             self._state_store.set_last_order_response(broker_account_id, response)
+            if response.status == "REJECTED" or order_req.is_exit_order:
+                self.decision_summary.record(
+                    tenant_id, broker_account_id, runner_mode or order_req.origin_execution_mode or self._process_mode,
+                    rejection=(response.message or "order_rejected") if response.status == "REJECTED" else None,
+                    exit_reason=order_req.exit_reason or "OTHER_EXIT",
+                )
             if idempotency_claimed and self._submission_outbox is None:
                 self._idempotency_store.complete(
                     tenant_id=tenant_id,
