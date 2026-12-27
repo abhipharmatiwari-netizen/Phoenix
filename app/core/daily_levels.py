@@ -51,6 +51,7 @@ class DailyLevelsCache:
         self._loaded_for_date: Optional[date] = None
         self._requested: frozenset[str] = frozenset()
         self._refresh_lock = threading.Lock()
+        self.auth_expired = False
 
     # Refresh cached levels for a list of instruments if needed.
     def refresh_for_instruments(self, instruments: Iterable[Dict[str, Any]]) -> bool:
@@ -58,6 +59,7 @@ class DailyLevelsCache:
             return self._refresh_missing(instruments)
 
     def _refresh_missing(self, instruments: Iterable[Dict[str, Any]]) -> bool:
+        self.auth_expired = False
         today = self._today()
         if self._loaded_for_date != today:
             self._levels.clear()
@@ -91,6 +93,9 @@ class DailyLevelsCache:
             except Exception as exc:
                 logger.warning("Failed to fetch daily levels for %s: %s", label, type(exc).__name__)
                 continue
+            if self.auth_expired:
+                # Do not repeat an explicitly expired session across every index.
+                break
             if levels is None:
                 continue
             self._levels[label] = levels
@@ -160,6 +165,8 @@ class DailyLevelsCache:
             finally:
                 if conn is not None:
                     conn.close()
+            if res.status == 401:
+                self.auth_expired = True
             limited = res.status in {408, 429, 500, 502, 503, 504} or (
                 res.status == 403 and "exceeding access rate" in text.lower()
             )
@@ -172,7 +179,10 @@ class DailyLevelsCache:
                     decoded = {}
                 if isinstance(decoded, dict) and not decoded.get("status"):
                     message = str(decoded.get("message") or "").lower()
-                    limited = decoded.get("errorcode") != "AG8001" and not any(
+                    self.auth_expired = decoded.get("errorcode") == "AG8001" or any(
+                        term in message for term in ("invalid token", "token expired")
+                    )
+                    limited = not self.auth_expired and not any(
                         term in message for term in ("token", "unauthorized", "forbidden", "permission")
                     )
             if not limited or attempt == 2:

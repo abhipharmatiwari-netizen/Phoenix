@@ -340,7 +340,8 @@ class MultiInstrumentIndicatorEngine:
         event_ts: datetime,
     ) -> None:
         if reason != "stale_gap":
-            logger.warning(
+            logger.log(
+                logging.INFO if reason == "session_rollover" else logging.WARNING,
                 "Resetting indicator state for %s tf=%ss due to %s: duration=%.0fs (max=%.0fs)",
                 label,
                 timeframe_seconds,

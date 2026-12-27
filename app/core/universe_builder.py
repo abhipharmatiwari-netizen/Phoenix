@@ -865,16 +865,17 @@ def build_instrument_universe(
                 instruments.extend(new_instruments)
             else:
                 logger.warning("[SKIP] [UNIVERSE] Unsupported type %s for %s, skipping", typ, name)
-        except Exception as e:
-            err_str = str(e)
-            if (
-                "AG8001" in err_str
-                or "invalid token" in err_str.lower()
-                or "token expired" in err_str.lower()
-                or "unauthorized" in err_str.lower()
+        except Exception as exc:
+            # A partial rebuild can remove subscriptions for a held contract.
+            # Neither provider text nor request headers belong in a traceback.
+            detail = str(exc).lower()
+            if isinstance(exc, PermissionError) or any(
+                term in detail for term in ("ag8001", "invalid token", "token expired", "unauthorized")
             ):
-                raise  # propagate auth errors so the caller can re-login
-            logger.error("[ERROR] [UNIVERSE] Error building %s: %s", name, e, exc_info=True)
+                raise PermissionError("Unauthorized quote request") from None
+            if isinstance(exc, (OSError, http.client.HTTPException)) or "quote" in detail or "ltp" in detail:
+                raise RuntimeError("Universe quote fetch failed") from None
+            raise RuntimeError("Universe component build failed") from None
 
     logger.info("[STATS] [UNIVERSE] Total instruments built: %d", len(instruments))
 

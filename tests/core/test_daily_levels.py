@@ -199,3 +199,25 @@ def test_daily_levels_are_unavailable_after_ist_midnight(monkeypatch):
     assert cache.coverage()["missing"] == 0
     now = now.replace(minute=30)
     assert cache.coverage()["missing"] == 1 and cache.get_for_label("NIFTY_IDX") is None
+
+
+@pytest.mark.parametrize("status,body", [(401, {}), (200, {"status": False, "errorcode": "AG8001"})])
+def test_expired_session_stops_batch_and_retries_missing_levels_after_renewal(monkeypatch, status, body):
+    mod = importlib.import_module(MODULE_PATH)
+    indices = [dict(label=name, exchange="NSE", token=i) for i, name in enumerate(("BANKNIFTY_IDX", "NIFTY_IDX"))]
+    replies = [(status, body)] + [(200, {"status": True, "data": [["2026-06-03", 2, 3, 1, 2]]})] * 2
+
+    def connection():
+        code, data = replies.pop(0)
+        return types.SimpleNamespace(
+            request=lambda *args, **kwargs: None, close=lambda: None,
+            getresponse=lambda: types.SimpleNamespace(status=code, read=lambda: json.dumps(data).encode()),
+        )
+
+    monkeypatch.setattr(mod, "_make_angel_connection", connection)
+    monkeypatch.setattr(mod.rate_limiter, "acquire", lambda _: None)
+    cache = mod.DailyLevelsCache(types.SimpleNamespace(_headers=dict))
+    assert not cache.refresh_for_instruments(indices)
+    assert cache.auth_expired and len(replies) == 2 and cache.coverage()["missing"] == 2
+    assert cache.refresh_for_instruments(indices)
+    assert not cache.auth_expired and not replies and cache.coverage()["missing"] == 0

@@ -924,9 +924,13 @@ def test_prune_indicator_state_for_active_labels_skips_empty_active_set():
     assert "NIFTY_IDX" in engine.states
 
 
-def test_refresh_strategy_instances_marks_degraded_in_legacy_mode():
+def test_refresh_strategy_instances_marks_degraded_in_legacy_mode(monkeypatch):
     """When reconcile_open_legs is disabled, open_legs are preserved (not cleared)
     and the strategy is marked DEGRADED per Architecture §13 critical ATM rule."""
+    from app.core.degraded_scope_manager import DegradedScopeManager
+
+    monkeypatch.setattr(mis, "degraded_scope_manager", DegradedScopeManager())
+
     class _Strategy:
         def __init__(self) -> None:
             self.open_legs = {"OLD_LABEL": object()}
@@ -961,6 +965,7 @@ def test_refresh_strategy_instances_marks_degraded_in_legacy_mode():
     # Architecture: open_legs must NOT be cleared; strategy enters DEGRADED instead
     assert len(inst.open_legs) == 1  # preserved, not cleared
     assert inst._degraded is True
+    assert mis.degraded_scope_manager.scope_count() == 1
     assert summary["open_legs_before"] == 1
     assert summary["open_legs_after"] == 1
     assert summary["degraded"] == 1

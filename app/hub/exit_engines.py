@@ -2514,7 +2514,7 @@ class PositionTrailingLockEngine:
     def _maybe_log_suppression_skip(
         self, *, tenant_id: Any, broker_account_id: Any
     ) -> None:
-        """Emit a rate-limited (1 per 60s per scope) suppression-skip event."""
+        """Warn on entry to a hold and retain one informational heartbeat per minute."""
         key = (str(tenant_id), str(broker_account_id))
         now = self.clock.now_utc()
         last = self._suppression_log_state.get(key)
@@ -2528,7 +2528,7 @@ class PositionTrailingLockEngine:
                 "Trailing-lock evaluation skipped because the kill switch "
                 "is tripped or its state is unavailable for this scope."
             ),
-            level=logging.WARNING,
+            level=logging.WARNING if last is None else logging.INFO,
             tenant_id=tenant_id,
             broker_account_id=broker_account_id,
         )
@@ -3321,6 +3321,7 @@ class PositionTrailingLockEngine:
                 broker_account_id=broker_account_id,
             )
             return
+        self._suppression_log_state.pop((str(tenant_id), str(broker_account_id)), None)
 
         positions = self.state_store.get_positions(broker_account_id) or []
         for pos in positions:
@@ -3600,6 +3601,8 @@ class PositionTrailingLockEngine:
             self._maybe_log_suppression_skip(
                 tenant_id=tenant_id, broker_account_id=broker_account_id,
             )
+        else:
+            self._suppression_log_state.pop((str(tenant_id), str(broker_account_id)), None)
         positions = self.state_store.get_positions(broker_account_id) or []
         live_symbols: set[str] = set()
         # Issue #225 (PR #236 review P2): track every symbol present in
