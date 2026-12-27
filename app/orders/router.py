@@ -548,7 +548,7 @@ def _resolve_lot_size(order_req: OrderRequest) -> tuple[Optional[int], Optional[
 
 
 # Resolve a fallback price for capital checks using stop price or latest LTP.
-def _resolve_reference_price(order_req: OrderRequest) -> Optional[float]:
+def _resolve_reference_price(order_req: OrderRequest, *, capital_check: bool = False) -> Optional[float]:
     try:
         if order_req.limit_price is not None and float(order_req.limit_price) > 0:
             return None
@@ -561,9 +561,17 @@ def _resolve_reference_price(order_req: OrderRequest) -> Optional[float]:
         pass
     # Read contract identity, price and timestamp under one mapping lock.
     # A historical bar or an obsolete ATM alias cannot price an entry.
-    price, _ = dashboard_bus.get_fresh_contract_price(
+    price, reason = dashboard_bus.get_fresh_contract_price(
         symbol=order_req.symbol, token=order_req.symbol_token, as_of=datetime.now(timezone.utc),
     )
+    if capital_check and price is None and not order_req.is_exit_order:
+        # Never log the success label, request, account or raw provider message.
+        if reason not in {
+            "missing_quote", "stale_quote", "future_quote", "missing_symbol", "invalid_price",
+            "symbol_mismatch", "token_mismatch", "invalid_timestamp", "invalid_freshness_threshold",
+        }:
+            reason = "unavailable"
+        logger.info("capital.reference_unavailable reason=%s", reason)
     return price
 
 
@@ -1662,7 +1670,7 @@ class OrderRouter:
                 )
                 return _finalize_response(response)
 
-        reference_price = _resolve_reference_price(order_req_exec)
+        reference_price = _resolve_reference_price(order_req_exec, capital_check=True)
         instrument_meta = dashboard_bus.resolve_instrument_meta(
             symbol=order_req_exec.symbol,
             token=order_req_exec.symbol_token,

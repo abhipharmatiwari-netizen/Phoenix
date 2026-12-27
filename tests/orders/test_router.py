@@ -816,7 +816,7 @@ def test_runtime_exit_preflight_requires_exact_whole_lots(monkeypatch, size, uni
     assert not mod._preflight_order_quantity(req)[0]
 
 
-def test_capital_reference_requires_current_contract_even_after_label_roll(monkeypatch):
+def test_capital_reference_requires_current_contract_even_after_label_roll(monkeypatch, caplog):
     from datetime import UTC, datetime, timedelta
 
     from app.core.dashboard_bus import DashboardBus
@@ -838,10 +838,17 @@ def test_capital_reference_requires_current_contract_even_after_label_roll(monke
     bus.record_tick("ATM", 100, now)
     assert mod._resolve_reference_price(req) == 100
     req.symbol_token = "43"
-    assert mod._resolve_reference_price(req) is None
+    caplog.set_level("INFO", logger=mod.logger.name)
+    assert mod._resolve_reference_price(req, capital_check=True) is None
+    assert "capital.reference_unavailable reason=token_mismatch" in caplog.text
+    assert symbol not in caplog.text
     req.symbol_token = "42"
     bus.set_instrument_meta({"ATM": {"symbol": "OTHER", "token": "43"}})
     bus.record_tick("ATM", 101, now)
-    assert mod._resolve_reference_price(req) is None
+    assert mod._resolve_reference_price(req, capital_check=True) is None
+    assert "capital.reference_unavailable reason=missing_quote" in caplog.text
+    monkeypatch.setattr(bus, "get_fresh_contract_price", lambda **_: (None, "fixture-private"))
+    assert mod._resolve_reference_price(req, capital_check=True) is None
+    assert "fixture-private" not in caplog.text
     req.stop_price = 99
     assert mod._resolve_reference_price(req) == 99
