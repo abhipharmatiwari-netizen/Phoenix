@@ -1,5 +1,12 @@
 # OI/ML Shadow Sidecar Runbook
 
+> **Temporary LightGBM suspension.** Phoenix excludes LightGBM from the standard
+> image and refuses model training, export and scoring, including preloaded
+> models. Both scorer aliases are blocked. Keep OI/ML promotion on hold until
+> a patched version passes the dependency audit and the code guard is reviewed.
+> Dataset validation with `--dry-run` remains available. EMA20 is independent.
+> The model steps below apply only after the suspension is lifted.
+
 Status: dormant operator record for the OI/ML CE seller shadow sidecar as of
 2026-06-21 IST.
 
@@ -26,7 +33,7 @@ subsequently removed; there is no sidecar container to restart implicitly.
 | Dry-run spread risk | Last VM smoke values were `OI_ML_SHADOW_SPREAD_WIDTH_POINTS=50` and `OI_ML_SHADOW_MAX_SPREAD_LOSS_RUPEES=2000`; both apply only to an explicitly enabled dry-run sidecar |
 | Virtual spread cap | `OI_ML_SHADOW_MAX_OPEN_SPREADS=1`; open virtual spreads block repeat staging |
 | Broker proxy/session | Preserved for a future reviewed run; inactive while dormant |
-| LightGBM support | Implemented with `lightgbm==4.6.0`; artifact paths and a passed model-validation report must be explicit |
+| LightGBM support | Suspended pending an audited fix for CVE-2026-92786 |
 | Continuous NSE validation | Inactive while dormant; latest `ERROR` must block entries after reactivation |
 | Snapshot validation window | `09:15`-`15:30` IST; trade-decision window remains `09:45`-`14:30` IST |
 | Virtual lifecycle | `STAGED -> VIRTUAL_FILLED -> VIRTUAL_EXITED event -> FLAT`; realized dry-run PnL is stored |

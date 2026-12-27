@@ -60,7 +60,9 @@ class _ArrayLike:
         return self.value
 
 
-def test_lightgbm_runtime_scorer_uses_feature_order_and_mae_model():
+def test_lightgbm_runtime_scorer_uses_feature_order_and_mae_model(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     classifier = _FakeModel([0.71])
     mae = _FakeModel([35.5])
     scorer = LightGbmOiMlScorer(
@@ -78,7 +80,9 @@ def test_lightgbm_runtime_scorer_uses_feature_order_and_mae_model():
     assert score.metadata["scorer"] == "lightgbm"
 
 
-def test_lightgbm_runtime_scorer_uses_default_mae_without_mae_model():
+def test_lightgbm_runtime_scorer_uses_default_mae_without_mae_model(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     scorer = LightGbmOiMlScorer(
         classifier_model=_FakeModel([[0.62]]),
         feature_names=("x",),
@@ -91,7 +95,9 @@ def test_lightgbm_runtime_scorer_uses_default_mae_without_mae_model():
     assert score.predicted_mae_premium == 25.0
 
 
-def test_lightgbm_runtime_scorer_accepts_array_like_predictions():
+def test_lightgbm_runtime_scorer_accepts_array_like_predictions(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     scorer = LightGbmOiMlScorer(
         classifier_model=_FakeModel(_ArrayLike([0.67])),
         mae_model=_FakeModel(_ArrayLike([[18.0]])),

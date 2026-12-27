@@ -8,7 +8,7 @@ import json
 import math
 from typing import Any, Mapping, Protocol, Sequence
 
-from app.strategies.oi_ml.training import LightGbmUnavailableError
+from app.strategies.oi_ml import training
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ class LightGbmOiMlScorer:
         mae_model_path: str | Path | None = None,
         default_mae_premium: float = 0.0,
     ) -> "LightGbmOiMlScorer":
-        lgb = _import_lightgbm()
+        lgb = training.require_lightgbm()
         with Path(feature_names_path).open("r", encoding="utf-8") as fh:
             payload = json.load(fh)
         feature_names = _feature_names_from_payload(payload)
@@ -98,6 +98,7 @@ class LightGbmOiMlScorer:
         )
 
     def score(self, features: Mapping[str, Any]) -> OiMlScore:
+        training.require_lightgbm()
         matrix = [[_numeric(features.get(name)) for name in self.feature_names]]
         probability = _first_prediction(self.classifier_model.predict(matrix))
         if self.mae_model is not None:
@@ -112,17 +113,6 @@ class LightGbmOiMlScorer:
                 "feature_count": len(self.feature_names),
             },
         )
-
-
-def _import_lightgbm() -> Any:
-    try:
-        import lightgbm as lgb  # type: ignore
-    except Exception as exc:  # pragma: no cover - depends on optional package
-        raise LightGbmUnavailableError(
-            "lightgbm is required for runtime OI/ML scoring. "
-            "Install it in the strategy runtime before enabling model scoring."
-        ) from exc
-    return lgb
 
 
 def _feature_names_from_payload(payload: Any) -> list[str]:

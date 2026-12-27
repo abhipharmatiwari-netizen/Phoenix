@@ -19,7 +19,18 @@ DEFAULT_REGRESSION_LABEL = "mae_premium"
 
 
 class LightGbmUnavailableError(RuntimeError):
-    """Raised when training is requested without the optional dependency."""
+    """Raised when the optional model provider cannot be used."""
+
+
+class LightGbmDisabledError(LightGbmUnavailableError):
+    """A deliberate suspension must never select a different training backend."""
+
+
+def require_lightgbm() -> Any:
+    """Keep all model entry points closed until a patched release passes audit."""
+    raise LightGbmDisabledError(
+        "LightGBM training and scoring are temporarily disabled (CVE-2026-92786)."
+    )
 
 
 @dataclass(frozen=True)
@@ -145,7 +156,7 @@ def train_lightgbm(
     params: Mapping[str, Any] | None = None,
     num_boost_round: int = 100,
 ) -> LightGbmTrainingResult:
-    lgb = _import_lightgbm()
+    lgb = require_lightgbm()
     dataset = validate_training_records(
         records,
         label_name=label_name,
@@ -170,20 +181,10 @@ def train_lightgbm(
 
 
 def save_lightgbm_model(result: LightGbmTrainingResult, path: str | Path) -> None:
+    require_lightgbm()
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     result.model.save_model(str(target))
-
-
-def _import_lightgbm() -> Any:
-    try:
-        import lightgbm as lgb  # type: ignore
-    except Exception as exc:  # pragma: no cover - exercised by tests via monkeypatch
-        raise LightGbmUnavailableError(
-            "lightgbm is required for OI/ML model training. "
-            "Install it in the training environment before running the trainer."
-        ) from exc
-    return lgb
 
 
 def _numeric(value: Any) -> float:
@@ -220,7 +221,9 @@ __all__ = [
     "DEFAULT_FEATURE_PREFIX",
     "DEFAULT_REGRESSION_LABEL",
     "LightGbmTrainingResult",
+    "LightGbmDisabledError",
     "LightGbmUnavailableError",
+    "require_lightgbm",
     "TrainingDataset",
     "load_training_jsonl",
     "records_from_rows",

@@ -1,6 +1,4 @@
 logzero==1.7.0
-lightgbm==4.7.0
-narwhals==2.31.0
 pydantic==2.12.5
 pydantic-settings==2.14.2
 email-validator==2.3.0

@@ -255,7 +255,9 @@ def test_refresh_listed_expiry_preserves_explicit_config_after_date_change(monke
     assert resolved_for_day == date(2026, 5, 27)
 
 
-def test_build_lightgbm_scorer_requires_artifact_paths():
+def test_build_lightgbm_scorer_requires_artifact_paths(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     cfg = OiMlShadowRunnerConfig(
         enabled=True,
         scorer_mode="lightgbm",
@@ -266,6 +268,8 @@ def test_build_lightgbm_scorer_requires_artifact_paths():
 
 
 def test_build_lightgbm_scorer_loads_artifacts(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     calls = {}
 
     class FakeLightGbmScorer:
@@ -297,7 +301,9 @@ def test_build_lightgbm_scorer_loads_artifacts(monkeypatch):
     }
 
 
-def test_build_lightgbm_scorer_requires_passed_validation_report():
+def test_build_lightgbm_scorer_requires_passed_validation_report(monkeypatch):
+    # Preserve artifact and feature contract tests with model doubles only.
+    monkeypatch.setattr("app.strategies.oi_ml.training.require_lightgbm", lambda: None)
     cfg = OiMlShadowRunnerConfig(
         enabled=True,
         scorer_mode="lightgbm",

@@ -23,6 +23,7 @@ from app.risk.option_sell_guard import OptionSellGuardConfig
 from app.strategies.oi_ml.decision import OiMlCeDecisionEngine, OiMlDecisionConfig, OiMlEntryAction
 from app.strategies.oi_ml.greek_risk import OiMlGreekRiskConfig
 from app.strategies.oi_ml.order_intents import OiMlOrderIntentConfig, build_order_intent_from_candidate
+from app.strategies.oi_ml import training
 from app.strategies.oi_ml.scoring import (
     ConstantOiMlScorer,
     LightGbmOiMlScorer,
@@ -498,14 +499,14 @@ def _build_scorer(config: OiMlShadowRunnerConfig) -> OiMlScorer:
             raise RuntimeError(
                 "OI/ML constant scorer is smoke-only; set "
                 "OI_ML_SHADOW_ALLOW_CONSTANT_SCORER=true only for explicit "
-                "connectivity tests, or use OI_ML_SHADOW_SCORER=lightgbm "
-                "with validated artifacts"
+                "connectivity tests."
             )
         return ConstantOiMlScorer(
             probability=config.constant_probability,
             predicted_mae_premium=config.constant_mae_premium,
         )
     if config.scorer_mode in {"lightgbm", "lgbm"}:
+        training.require_lightgbm()
         missing = []
         if not config.lightgbm_classifier_path:
             missing.append("OI_ML_SHADOW_LIGHTGBM_CLASSIFIER_PATH")
