@@ -36,8 +36,10 @@ RULES = {
     "Missing or stale valuation": r"unavailable_marks=[1-9]|unrealized_pnl=unavailable|stale[_ ](?:quote|ltp|price|mark)|ltp_unavailable",
     "Quote or tick failure": r"quote fetch failed|tick.*(?:dropped|out.of.order)|feed.*(?:stale|lagging)|crossed_book|invalid_depth|missing_execution_side",
     "Broker or stream disconnect": r"socket.*(?:lost|disconnect|closed|error)|reconnect(?:ing|ed)|connection (?:reset|refused)|timed? ?out",
-    "Authentication failure": r"invalid token|unauthori[sz]ed|login failed|token expired|authentication failed",
-    "Risk or safety intervention": r"kill_switch_(?:active|tripped)|max_daily_loss_(?:hit|breach)|drawdown.*breach|safety_hold",
+    "Authentication failure": r"invalid token|unauthori[sz]ed|login failed|token expired|authentication[_ ]failed",
+    "Exit quantity exceeded the held position": r"ORDER_EXIT_QTY_CLAMPED_TO_POSITION",
+    "Capital price unavailable": r"CAPITAL_NOTIONAL_MISSING|missing_or_non_positive_price_fail_closed",
+    "Risk or safety intervention": r"kill[_ -]switch[ _](?:active|activated|tripped)|max_daily_loss_(?:hit|breach)|drawdown.*breach|safety_hold",
     "State or order discrepancy": r"duplicate_fill|orphan[_ ]|reconcil\w*[_ ](?:failed|mismatch)|degraded_scope[s]?=[1-9]|ledger_pnl_mismatch|unknown_order_id",
     "Virtual order rejection": r"shadow_fill_rejected|shadow_pending_terminal|order_lifecycle_terminal_reject",
     "Margin discrepancy": r"insufficient_margin|margin_unavailable|unverified_pending_margin|available_balance=-[0-9]",
@@ -113,7 +115,10 @@ def classify(lines, source, start, end):
                     totals["confirmed"] += int(confirmed[1])
             if "ENTRY_BLOCKED_COOLOFF" in msg and "[WARNING]" in msg:
                 totals["cooldowns"] += 1
-                continue
+            if "POSITION_TRAILING_LOCK_SKIPPED_KILL_SWITCH" in msg:
+                totals["held_trailing_checks"] += 1
+            if "Resetting indicator state" in msg and "session_rollover" in msg:
+                totals["session_rollovers"] += 1
             if "universe.quote_recovered" in msg:
                 totals["quote_recoveries"] += 1
             if "SIGNAL_SUMMARY" in msg:
@@ -127,9 +132,18 @@ def classify(lines, source, start, end):
                         beats.append(ts)
         codes = [name for name, pattern in PATTERNS if pattern.search(msg)]
         if "Admin dashboard checks returned HTTP 401" in codes:
-            codes = ["Admin dashboard checks returned HTTP 401"]
+            codes = [c for c in codes if c != "Authentication failure"]
+        if "HTTP server error" in codes:
+            # Keep only status and fixed route classes, never request paths or query strings.
+            match = re.search(r'HTTP/[\d.]+"? (5\d\d)\b', msg)
+            kind = "readyz" if re.search(r"\bGET /readyz(?:[? ]|$)", msg) else "other"
+            status = match[1] if match else "upstream"
+            totals[f"{source}_{kind}_{status}"] += 1
         if "Network timeout while fetching market quotes" in codes:
-            codes = ["Network timeout while fetching market quotes"]
+            codes = [c for c in codes if c not in {"Quote or tick failure", "Broker or stream disconnect"}]
+        if not codes and not re.search(r"\b(ERROR|CRITICAL|FATAL|alert|crit)\b", msg, re.I):
+            if "ENTRY_BLOCKED_COOLOFF" in msg or ("Resetting indicator state" in msg and "session_rollover" in msg):
+                continue
         if not codes and re.search(r"\[(?:WARN(?:ING)?|ERROR|CRITICAL|FATAL|alert|crit)\]|\b(?:ERROR|CRITICAL|WARNING):", msg, re.I):
             level = "Warning" if re.search("warn", msg, re.I) else "Error"
             subsystem = next((x for x in COMPONENTS if x in msg[:120]), source)
@@ -165,8 +179,11 @@ def review(start, end, now, *, closing=False):
             boot, health = status.strip().split()
             if health != "healthy":
                 flag(f"Unhealthy {source} container")
-            if not stamp(boot) or stamp(boot) > start:
+            started_at = stamp(boot)
+            if not started_at or started_at > start:
                 flag(f"Container restart or incomplete {source} logs")
+                if started_at:
+                    counts[f"{source}_uncovered_seconds"] = int((min(started_at, end) - start).total_seconds())
             data = run(["docker", "logs", "--timestamps", "--since", start.isoformat(), "--until", end.isoformat(), container])
             hits, events = classify((data[0] + "\n" + data[1]).splitlines(), source, start, end)
             for code, occurrence in hits.items():
@@ -281,6 +298,12 @@ def document(day, windows, links):
         f"Additional observations include {totals['confirmed']} verified flat exit confirmations, "
         f"{totals['cooldowns']} EMA20 cooldown blocks, {totals['quote_recoveries']} recovered quote batches "
         f"and {totals['nginx_401']} nginx 401 log lines. HTTP counts from different layers can overlap.", "",
+        f"Recorded {totals['held_trailing_checks']} trailing hold messages and "
+        f"{totals['session_rollovers']} session rollover resets. Time before the current container started "
+        f"was {totals['backend_uncovered_seconds']}s for the backend and {totals['nginx_uncovered_seconds']}s for nginx.", "",
+        "HTTP failures by layer, route class and status appear below when available.",
+        *[f"- {key.replace('_', ' ')} × {totals[key]}" for key in sorted(totals)
+          if re.fullmatch(r"(backend|nginx)_(readyz|other)_(5\d\d|upstream)", key)], "",
         "Times are IST. The opening check includes five pre-open minutes. Counts describe log events. "
         "One terminal trade can include several fills. Ledger figures are cumulative from 09:00 and allow "
         "three minutes for reconciliation during the session. A dash means the snapshot was unavailable.", "",

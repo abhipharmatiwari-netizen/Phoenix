@@ -120,3 +120,25 @@ def test_expected_cooloff_and_confirmations_separate_from_mark_and_gap_findings(
     assert counts["cooldowns"] == counts["quote_recoveries"] == 1
     assert counts["confirmed"] == 2
     assert set(findings) == {"Future-dated valuation rejected", "Indicator reset after a missing interval"}
+
+
+def test_reviewer_preserves_safety_signals_and_redacts_http_details():
+    lines = [
+        "[WARNING] Resetting indicator state due to session_rollover",
+        "[ERROR] Kill-switch activated",
+        "[WARNING] ENTRY_BLOCKED_COOLOFF execution_mode=LIVE",
+        "[WARNING] ORDER_EXIT_QTY_CLAMPED_TO_POSITION",
+        "[WARNING] CAPITAL_NOTIONAL_MISSING",
+        '[INFO] "GET /readyz?private HTTP/1.1" 503',
+        '[INFO] "GET /private HTTP/1.1" 500',
+    ]
+    findings, counts = review.classify([f"{OPEN.isoformat()} {line}" for line in lines],
+                                       "backend", OPEN, OPEN + timedelta(minutes=2))
+    assert counts["backend_readyz_503"] == counts["backend_other_500"] == 1
+    assert counts["session_rollovers"] == 1
+    assert findings["HTTP server error"]["count"] == 2
+    assert "Unexpected LIVE order evidence" in findings and "Risk or safety intervention" in findings
+    assert "Exit quantity exceeded the held position" in findings
+    assert "Capital price unavailable" in findings
+    assert "Warning from backend" not in findings
+    assert "private" not in json.dumps([counts, findings])
