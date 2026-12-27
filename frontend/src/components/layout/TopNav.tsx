@@ -27,7 +27,7 @@ const TopNav: React.FC<TopNavProps> = ({
 }) => {
   const { user, logout } = useAuth();
   const [tenantId, setTenantId] = useState(getTenantId());
-  const [tenantOptions, setTenantOptions] = useState<TenantOption[]>([]);
+  const [tenantOptions, setTenantOptions] = useState<TenantOption[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -74,6 +74,9 @@ const TopNav: React.FC<TopNavProps> = ({
   }, [user]);
 
   useEffect(() => {
+    // While entitlements load, retain the selected tenant for the first
+    // authenticated overview request. Only a resolved empty list clears it.
+    if (tenantOptions === null) return;
     if (!tenantOptions.length) {
       if (tenantId) {
         persistTenantId('');
@@ -93,7 +96,7 @@ const TopNav: React.FC<TopNavProps> = ({
   }, [tenantId, tenantOptions]);
 
   const sortedTenantOptions = useMemo(
-    () => [...tenantOptions].sort((left, right) => left.label.localeCompare(right.label)),
+    () => [...(tenantOptions ?? [])].sort((left, right) => left.label.localeCompare(right.label)),
     [tenantOptions],
   );
 
