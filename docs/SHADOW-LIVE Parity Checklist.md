@@ -155,6 +155,10 @@ Review any replacement of the router or risk manager, new service, storage redes
 
 ## SHADOW trading session observations
 
+- [2026-12-24](observations/SHADOW-2026-12-24.md) · 8/8 windows recorded · 17 distinct findings · 17 linked issues
+
+- [2026-12-23](observations/SHADOW-2026-12-23.md) · 8/8 windows recorded · 15 distinct findings · 15 linked issues
+
 - [2026-12-22](observations/SHADOW-2026-12-22.md) · 8/8 windows recorded · 9 distinct findings · 9 linked issues
 
 - [2026-12-21](observations/SHADOW-2026-12-21.md) · 8/8 windows · previous image `a7281fc` · 20 virtual fills, ₹1,116.75 realized, flat at close. Seven automatic findings and one report correction are tracked in #407–#414. This session predates Phase 5.
