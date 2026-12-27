@@ -569,8 +569,13 @@ async def test_router_idempotency_suppresses_parallel_duplicate_submit(monkeypat
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["LIVE", "SHADOW"])
-@pytest.mark.parametrize("units,held,expected", [(False, 30, 30), (True, 30, 30), (True, 60, 30)])
-async def test_exit_quantity_is_clamped_only_when_oversized(monkeypatch, mode, units, held, expected, caplog):
+@pytest.mark.parametrize("units,requested,held,expected,clamp", [
+    (False, 30, 30, 30, True), (False, 1, 60, 30, False), (False, 2, 60, 60, False),
+    (True, 30, 30, 30, False), (True, 30, 60, 30, False),
+])
+async def test_exit_quantity_is_clamped_only_when_oversized(
+    monkeypatch, mode, units, requested, held, expected, clamp, caplog,
+):
     mod = importlib.import_module(MODULE_PATH)
     monkeypatch.setenv("TRADE_MODE", mode)
     monkeypatch.setattr(
@@ -641,7 +646,7 @@ async def test_exit_quantity_is_clamped_only_when_oversized(monkeypatch, mode, u
     )
     request = OrderRequest(
         symbol="BANKNIFTY30JUN2653200PE",
-        quantity=30,
+        quantity=requested,
         side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         product_type=ProductType.INTRADAY,
@@ -668,7 +673,7 @@ async def test_exit_quantity_is_clamped_only_when_oversized(monkeypatch, mode, u
     assert int(response.requested_quantity or 0) == expected
     assert runner.last_order_req.broker_unit_exit is False
     assert runner.last_order_req.exit_reason == "KILL_SWITCH_ACCOUNT_LOSS"
-    assert ("ORDER_EXIT_QTY_CLAMPED_TO_POSITION" in caplog.text) is (not units)
+    assert ("ORDER_EXIT_QTY_CLAMPED_TO_POSITION" in caplog.text) is clamp
 
 
 @pytest.mark.anyio

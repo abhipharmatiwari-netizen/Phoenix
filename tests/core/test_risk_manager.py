@@ -125,6 +125,8 @@ def test_square_off_all_prefers_hub_exit_submitter(risk_manager, monkeypatch):
     risk_manager.square_off_all(trade_mode="LIVE", tag="MAX_LOSS_EXIT")
 
     assert len(hub_calls) == 1
+    assert hub_calls[0]["quantity"] == 2
+    assert hub_calls[0]["broker_unit_exit"] is False
     assert hub_calls[0]["reason"] == "MAX_LOSS_EXIT"
     assert "NIFTY24MAYFUT" not in risk_manager.open_positions
     assert risk_manager.should_suppress_broker_sync_entry("NIFTY24MAYFUT") is True

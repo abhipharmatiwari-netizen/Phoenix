@@ -2487,7 +2487,9 @@ class RiskManager:
         trade_mode: str,
         tag: Optional[str],
         reason: Optional[str],
+        broker_unit_exit: bool = False,
     ) -> bool:
+        # Legacy positions store lots. Only an authoritative Hub leg is already in units.
         submitter = self._hub_exit_submitter
         if submitter is None:
             return False
@@ -2505,6 +2507,7 @@ class RiskManager:
                     tradingsymbol=tradingsymbol,
                     side=str(side or "").upper(),
                     quantity=int(quantity),
+                    broker_unit_exit=broker_unit_exit,
                     trade_mode=str(trade_mode or ""),
                     tag=tag,
                     reason=reason,
@@ -3197,7 +3200,7 @@ class RiskManager:
                 symboltoken=str(matches[0][1]["token"]), tradingsymbol=symbol,
                 side="BUY" if units < 0 else "SELL", quantity=abs(units),
                 trade_mode=self.current_trade_mode, tag="KILL_SWITCH_EXIT",
-                reason="KILL_SWITCH_ACCOUNT_LOSS",
+                reason="KILL_SWITCH_ACCOUNT_LOSS", broker_unit_exit=True,
             ):
                 logger.error("risk_manager.hub_loss_exit_unconfirmed: reconcile contract=%s", symbol)
 

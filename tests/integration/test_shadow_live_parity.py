@@ -184,6 +184,37 @@ def test_unknown_floating_pnl_is_not_a_peak_or_drawdown(loss_case, problem):
     c.risk.square_off_all.assert_called_once()
 
 
+def test_feed_gap_with_restart_needs_exact_held_quote_before_drawdown_exit(loss_case):
+    """Reproduce the sequence of the Dec 23 outage with controlled prices."""
+    c = loss_case
+    c.bus.record_tick(LABEL, 867.55, c.now)
+    initial = c.risk.evaluate_account_loss(now=c.now, force=True)
+    assert initial["daily_peak_total_pnl"] == pytest.approx(3000)
+    for elapsed in (151, 181, 322):
+        now = c.now + timedelta(seconds=elapsed)
+        if elapsed == 181:
+            c.risk._persist_state(force=True)
+            c.risk = c.restart()
+        if elapsed == 322:
+            c.bus.set_instrument_meta({LABEL: {"symbol": "OTHERCE", "token": "456"}, "HELD": META})
+            c.bus.record_tick(LABEL, 1100, now)
+        result = c.risk.evaluate_account_loss(now=now, force=True)
+        assert result["daily_total_pnl"] is result["total_drawdown"] is None
+        assert result["daily_peak_total_pnl"] == pytest.approx(3000)
+        assert _guard_decision(c, OrderPurpose.ENTRY) == (False, "missing_pnl_fail_closed")
+        assert _guard_decision(c, OrderPurpose.EXIT)[0]
+        c.risk.square_off_all.assert_not_called()
+
+    now = c.now + timedelta(seconds=323)
+    c.bus.record_tick("HELD", 967.55, now)
+    restored = c.risk.evaluate_account_loss(now=now, force=True)
+    assert restored["total_drawdown"] == pytest.approx(3000)
+    assert restored["kill_switch_activated"]
+    c.risk.evaluate_account_loss(now=now + timedelta(seconds=1), force=True)
+    c.risk.square_off_all.assert_called_once()
+    assert c.risk.square_off_all.call_args.kwargs["ltp_lookup"] == {LABEL: 967.55}
+
+
 def test_unknown_mark_preserves_realized_loss_protection(loss_case):
     c = loss_case
     c.risk.daily_realized_pnl = -5000

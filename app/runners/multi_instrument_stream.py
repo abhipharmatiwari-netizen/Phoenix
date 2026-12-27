@@ -3995,6 +3995,7 @@ def stream_multi_instruments(
             trade_mode: str,
             tag: Optional[str],
             reason: Optional[str],
+            broker_unit_exit: bool,
         ) -> bool:
             if str(trade_mode or "").upper() not in {"LIVE", "SHADOW"}:
                 return False
@@ -4021,7 +4022,7 @@ def stream_multi_instruments(
                 stop_price=None,
                 tag=submit_tag or "RUNTIME_EXIT",
                 purpose=OrderPurpose.EXIT,
-                broker_unit_exit=True,
+                broker_unit_exit=broker_unit_exit,
                 require_position_evidence=True,
                 origin_execution_mode=trade_mode.upper(),
                 exit_reason=reason or submit_tag,
