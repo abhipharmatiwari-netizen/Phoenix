@@ -30,6 +30,8 @@ RUN apt-get update \
 
 # Copy installed packages from builder
 COPY --from=builder /install /usr/local
+# Fail the build if another dependency brings back the suspended model runtime.
+RUN python -I -c "import importlib.util, sys; sys.exit('LightGBM is disabled') if importlib.util.find_spec('lightgbm') else None"
 
 # Create non-root user
 RUN adduser --system --no-create-home --group appuser

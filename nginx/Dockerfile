@@ -1,5 +1,5 @@
 # Stage 1: Build React app
-FROM node:18-alpine AS build
+FROM node:24-alpine AS build
 WORKDIR /app
 COPY frontend/package*.json ./
 RUN if [ -f package-lock.json ]; then npm ci || npm install; else npm install; fi

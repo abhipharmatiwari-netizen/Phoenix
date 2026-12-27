@@ -84,7 +84,7 @@ def test_training_matrix_converts_bool_none_and_numbers():
 def test_train_lightgbm_fails_clearly_when_dependency_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "lightgbm", None)
 
-    with pytest.raises(training.LightGbmUnavailableError, match="lightgbm is required"):
+    with pytest.raises(training.LightGbmDisabledError, match="temporarily disabled"):
         training.train_lightgbm([_record()])
 
 
@@ -109,7 +109,7 @@ def test_train_lightgbm_uses_optional_dependency_when_available(monkeypatch):
         Dataset=FakeDataset,
         train=fake_train,
     )
-    monkeypatch.setitem(sys.modules, "lightgbm", fake_lgb)
+    monkeypatch.setattr(training, "require_lightgbm", lambda: fake_lgb)
 
     result = training.train_lightgbm([_record()], num_boost_round=7)
     training.save_lightgbm_model(result, "model.txt")

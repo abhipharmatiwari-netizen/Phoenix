@@ -22,3 +22,16 @@ def test_callable_behaviour_placeholder(name):
     mod = importlib.import_module(MODULE_PATH)
     obj = getattr(mod, name)
     assert obj is not None
+
+
+def test_session_rollover_is_informational_but_stale_gap_still_warns(caplog):
+    import logging
+    from datetime import UTC, datetime
+
+    engine = importlib.import_module(MODULE_PATH).MultiInstrumentIndicatorEngine()
+    caplog.set_level(logging.INFO, logger="indicators_engine")
+    for reason in ["session_rollover", "stale_gap"]:
+        engine._log_reset_warning(label="IDX", timeframe_seconds=30, reason=reason,
+                                  bar_duration_seconds=600, max_duration_seconds=60, event_ts=datetime.now(UTC))
+    events = [record for record in caplog.records if "Resetting indicator state" in record.message]
+    assert [r.levelno for r in events] == [logging.INFO, logging.WARNING]

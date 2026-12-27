@@ -101,9 +101,9 @@ the retained image, and the operator Compose file. Verify it with `docker ps -a`
   `OI_SNAPSHOTTER_ENABLED=false`
 - tables: `public.option_chain_1m`, `public.oi_ml_shadow_order_intents`,
   `public.option_chain_validation_reports`
-- scorer: retained configuration is `missing`; promotable shadow requires
-  validated LightGBM artifacts and a passed model-validation report; `constant`
-  is smoke-only and requires an explicit override
+- scorer remains `missing`. LightGBM training and scoring are suspended
+  pending an audited fix for CVE-2026-92786. The `constant` scorer remains
+  restricted to explicit connectivity tests. Keep OI/ML promotion on hold.
 - broker access when explicitly enabled: sidecar forwards backend broker proxy
   env and reuses the Angel quote session during snapshotting
 - health visibility: backend currently sets

@@ -771,15 +771,18 @@ async def test_engine_logs_skip_event_with_rate_limit():
         _seed_ltp("NG22MAY26255CE", 16.50)
         for _ in range(5):
             await engine.evaluate_runners([_runner("t-1", "A1")])
+        assert len([m for m in captured if "POSITION_TRAILING_LOCK_SKIPPED_KILL_SWITCH" in m]) == 1
+        ksm.tripped = False
+        await engine.evaluate_runners([_runner("t-1", "A1")])
+        ksm.tripped = True
+        await engine.evaluate_runners([_runner("t-1", "A1")])
     finally:
         ee_mod.logger.removeHandler(handler)
 
     skip_events = [
         m for m in captured if "POSITION_TRAILING_LOCK_SKIPPED_KILL_SWITCH" in m
     ]
-    assert len(skip_events) == 1, (
-        f"expected exactly 1 rate-limited skip log within 60s window, got {len(skip_events)}: {skip_events}"
-    )
+    assert len(skip_events) == 2, "A new hold must warn even within the same minute"
 
 
 @pytest.mark.asyncio

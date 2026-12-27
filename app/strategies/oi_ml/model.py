@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 from app.strategies.oi_ml.training import (
     DEFAULT_BINARY_LABEL,
     DEFAULT_FEATURE_PREFIX,
+    LightGbmDisabledError,
     LightGbmTrainingResult,
     LightGbmUnavailableError,
     train_lightgbm,
@@ -142,6 +143,8 @@ def train_with_fallback(
             feature_prefix=feature_prefix,
             num_boost_round=num_boost_round,
         )
+    except LightGbmDisabledError:
+        raise
     except LightGbmUnavailableError:
         return _train_hist_gradient_boosting(
             records,

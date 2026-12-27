@@ -136,3 +136,49 @@ def test_set_handlers_wraps_on_data_and_emits_received_metric(ws_module):
         "stream_ws_ticks_received_total",
         labels={"source": "smartapi"},
     ) == 1.0
+
+
+def test_returning_socket_does_not_claim_reconnection_or_log_provider_data(ws_module, caplog):
+    runner = _runner(ws_module)
+    runner.set_handlers(on_data=lambda *_: None)
+    runner._circuit_trigger_failures = 1
+
+    def broken():
+        problem = OSError("getaddrinfo failed fixture-private")
+        runner.sws.on_error(None, problem)
+        runner._closed = True
+        raise problem
+
+    runner.sws.connect = broken
+    runner.start()
+    assert runner._consecutive_network_failures == 1
+    assert runner._circuit_open_until_mono > time.monotonic()
+    assert runner.state.status != "connected"
+    assert runner.state.last_error == "dns_failure"
+    assert "fixture-private" not in caplog.text
+
+
+def test_renewed_session_is_identity_bound_and_applied_on_reconnect(ws_module):
+    from types import SimpleNamespace
+
+    from app.runners.multi_instrument_stream import _refresh_stream_session
+
+    client = SimpleNamespace(jwt_token="previous")
+    runner = _runner(ws_module)
+    fresh = dict(clientCode="same", API_KEY="app", jwtToken="fresh", feedToken="feed2")
+    for invalid in ({"clientCode": "other"}, {"API_KEY": "other"}, {"feedToken": ""}, {"jwtToken": None}):
+        with pytest.raises(ValueError):
+            _refresh_stream_session(fresh | invalid, "same", "app", client, runner)
+        assert client.jwt_token == "previous" and runner._pending_session is None
+    assert _refresh_stream_session(fresh, "same", "app", client, runner) == client.jwt_token == "fresh"
+    calls = []
+
+    def connect():
+        calls.append((runner.sws.auth_token, runner.sws.feed_token))
+        runner._closed = True
+
+    runner.sws.connect = connect
+    runner.start()
+    assert calls == [("Bearer fresh", "feed2")]
+    assert runner.state.status == "disconnected"
+    assert runner._pending_session is None

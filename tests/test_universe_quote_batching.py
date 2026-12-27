@@ -146,3 +146,27 @@ def test_quote_auth_failure_propagates_without_retry_or_provider_text(monkeypatc
     with pytest.raises(PermissionError, match="^Unauthorized quote request$"):
         ub.get_ltp_for_tokens("dummy", "dummy", {"NSE": ["99926000"]})
     assert calls == [True]
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (TimeoutError("fixture-private"), RuntimeError),
+    (PermissionError("fixture-private"), PermissionError),
+    (RuntimeError("No LTP fetched fixture-private"), RuntimeError),
+])
+def test_universe_build_never_publishes_half_a_feed(monkeypatch, failure, expected):
+    entries = [{"name": name, "type": "INDEX"} for name in ("first", "second")]
+    monkeypatch.setattr(ub, "_load_universe", lambda _: {"underlyings": entries})
+    monkeypatch.setattr(ub, "load_scrip_master", lambda: [])
+    calls = []
+
+    def build(entry, *_):
+        calls.append(entry["name"])
+        if entry["name"] == "second":
+            raise failure
+        return [{"label": "first", "token": "1", "exchangeType": 1}]
+
+    monkeypatch.setattr(ub, "_build_index_underlying", build)
+    with pytest.raises(expected) as caught:
+        ub.build_instrument_universe("fixture", "fixture")
+    assert "fixture-private" not in str(caught.value)
+    assert calls == ["first", "second"]

@@ -195,6 +195,26 @@ async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number
     });
   });
 
+  await page.route('**/bff/admin/tenants', (route) => route.fulfill({
+    json: { tenants: [{ tenant_id: 'tenant-1', name: 'First' }, { tenant_id: 'tenant-2', name: 'Second' }] },
+  }));
+
+  await page.route('**/bff/admin/execution-evidence', async (route) => {
+    const headers = route.request().headers();
+    if (!headers.authorization?.startsWith('Bearer ') || headers['x-tenant-id'] !== 'tenant-2') {
+      await route.fulfill({ status: 403, json: { detail: 'Access denied' } });
+      return;
+    }
+    await route.fulfill({ json: {
+      process_mode: 'SHADOW',
+      observed_at: new Date().toISOString(),
+      accounts: [{
+        account_mode: 'SHADOW', destination: 'VIRTUAL', valuation: 'stale_quote',
+        quote_source: 'contract_ltp', kill_active: false,
+      }],
+    } });
+  });
+
   await page.route('**/bff/admin/strategies', async (route) => {
     await route.fulfill({
       status: 200,
@@ -345,6 +365,7 @@ test('local dashboard launch signs in and the browser resumes the session on rel
 });
 
 test('overview page mobile uses authenticated admin summary', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('phoenix.tenant_id', 'tenant-2'));
   await page.setViewportSize({ width: 390, height: 844 });
   const counters = { adminSummaryHits: 0 };
   await routeConsoleApis(page, counters);
@@ -359,6 +380,10 @@ test('overview page mobile uses authenticated admin summary', async ({ page }) =
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   await expect(page.getByText('Admin source').first()).toBeVisible();
   await expect(page.getByText('Operator Readiness')).toBeVisible();
+  const evidence = page.getByRole('region', { name: 'Execution and risk' });
+  await expect(evidence.getByRole('heading', { name: /SHADOW.*VIRTUAL/ })).toBeVisible();
+  await expect(evidence.getByText('stale quote')).toBeVisible();
+  await expect(evidence.getByText('Current valuation unavailable.')).toBeVisible();
   expect(counters.adminSummaryHits).toBeGreaterThan(0);
 });
 

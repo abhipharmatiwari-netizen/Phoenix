@@ -95,8 +95,8 @@ async def test_order_lifecycle_golden_entry_then_exit(monkeypatch):
         lambda **_k: {"lot_size": 50, "label": "NIFTY_ATM_CE_25750"},
     )
     monkeypatch.setattr(
-        "app.orders.router.dashboard_bus.get_last_price",
-        lambda _label: 100.0,
+        "app.orders.router.dashboard_bus.get_fresh_contract_price",
+        lambda **_k: (100.0, "fixture"),
     )
 
     runner = _Runner()

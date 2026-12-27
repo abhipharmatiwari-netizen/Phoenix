@@ -196,6 +196,7 @@ def replay(mode, tmp_path, patch, *, use_bars, restart=False):
         assert cover["side"] == "BUY" and cover["quantity"] == 30
         assert cover["strategy_name"] == "ema20_strategy" and cover["trade_mode"] == mode
         assert cover["reason"] == "KILL_SWITCH_ACCOUNT_LOSS"
+        assert cover["broker_unit_exit"] is True
     else:
         covers.assert_not_called()
         assert len(unpriced) == 3

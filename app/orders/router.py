@@ -43,6 +43,7 @@ from app.core.identifiers import (
 )
 from app.core.lot_size import lot_size_for_symbol_optional
 from app.core.logging_utils import log_event
+from app.orders.decision_summary import DecisionSummary
 from app.core.strategy_config_loader import load_strategy_env_from_yaml
 from app.data.bq_persister import insert_order_record, insert_trade_record
 from app.data.trade_records import (
@@ -547,7 +548,7 @@ def _resolve_lot_size(order_req: OrderRequest) -> tuple[Optional[int], Optional[
 
 
 # Resolve a fallback price for capital checks using stop price or latest LTP.
-def _resolve_reference_price(order_req: OrderRequest) -> Optional[float]:
+def _resolve_reference_price(order_req: OrderRequest, *, capital_check: bool = False) -> Optional[float]:
     try:
         if order_req.limit_price is not None and float(order_req.limit_price) > 0:
             return None
@@ -558,17 +559,20 @@ def _resolve_reference_price(order_req: OrderRequest) -> Optional[float]:
             return float(order_req.stop_price)
     except (TypeError, ValueError):
         pass
-    meta = dashboard_bus.resolve_instrument_meta(
-        symbol=order_req.symbol,
-        token=order_req.symbol_token,
+    # Read contract identity, price and timestamp under one mapping lock.
+    # A historical bar or an obsolete ATM alias cannot price an entry.
+    price, reason = dashboard_bus.get_fresh_contract_price(
+        symbol=order_req.symbol, token=order_req.symbol_token, as_of=datetime.now(timezone.utc),
     )
-    label = meta.get("label") if meta else None
-    if not label:
-        return None
-    ltp = dashboard_bus.get_last_price(label)
-    if ltp is None or ltp <= 0:
-        return None
-    return float(ltp)
+    if capital_check and price is None and not order_req.is_exit_order:
+        # Never log the success label, request, account or raw provider message.
+        if reason not in {
+            "missing_quote", "stale_quote", "future_quote", "missing_symbol", "invalid_price",
+            "symbol_mismatch", "token_mismatch", "invalid_timestamp", "invalid_freshness_threshold",
+        }:
+            reason = "unavailable"
+        logger.info("capital.reference_unavailable reason=%s", reason)
+    return price
 
 
 # Preflight lots-based quantities into broker quantities.
@@ -581,6 +585,14 @@ def _preflight_order_quantity(
         return False, "lot_size_missing", lots, None, None, underlying
     if lots is None:
         return False, "invalid_lots", None, lot_size, None, underlying
+    if order_req.broker_unit_exit:
+        if not order_req.is_exit_order or not order_req.require_position_evidence:
+            return False, "invalid_broker_unit_exit", None, lot_size, None, underlying
+        # The risk manager supplied the position size in units. Resolve the
+        # lot size only once so a contract refresh cannot change it mid-conversion.
+        lots, remainder = divmod(lots, lot_size)
+        if remainder:
+            return False, "quantity_not_multiple_of_lot_size", None, lot_size, None, underlying
     broker_qty = lots * lot_size
     if broker_qty <= 0 or broker_qty % lot_size != 0:
         return False, "quantity_not_multiple_of_lot_size", lots, lot_size, broker_qty, underlying
@@ -655,6 +667,7 @@ class OrderRouter:
         )
         self._idempotency_store = idempotency_store or InMemoryOrderIdempotencyStore()
         self._submission_outbox = submission_outbox or build_order_submission_outbox()
+        self.decision_summary = DecisionSummary()
         self._last_recovery_summary: dict[str, Any] = {}
         self._startup_recovery_block_new_entries = False
         self._startup_recovery_reason: Optional[str] = None
@@ -1301,6 +1314,10 @@ class OrderRouter:
                 reason=reason,
                 summary=dict(self._last_recovery_summary),
             )
+            self.decision_summary.record(
+                tenant_id, broker_account_id, order_req.origin_execution_mode or self._process_mode,
+                rejection="startup_recovery_degraded",
+            )
             return (
                 hub_order_id,
                 OrderResponse(
@@ -1327,8 +1344,16 @@ class OrderRouter:
         request_id = hub_order_id
         idempotency_claimed = False
 
+        runner_mode = None
+
         def _finalize_response(response: OrderResponse) -> Tuple[str, OrderResponse]:
             self._state_store.set_last_order_response(broker_account_id, response)
+            if response.status == "REJECTED" or order_req.is_exit_order:
+                self.decision_summary.record(
+                    tenant_id, broker_account_id, runner_mode or order_req.origin_execution_mode or self._process_mode,
+                    rejection=(response.message or "order_rejected") if response.status == "REJECTED" else None,
+                    exit_reason=order_req.exit_reason or "OTHER_EXIT",
+                )
             if idempotency_claimed and self._submission_outbox is None:
                 self._idempotency_store.complete(
                     tenant_id=tenant_id,
@@ -1560,7 +1585,7 @@ class OrderRouter:
                     max_open_lots=max_open_lots,
                 )
 
-        order_req_exec = replace(order_req_for_exec, quantity=int(broker_qty))
+        order_req_exec = replace(order_req_for_exec, quantity=int(broker_qty), broker_unit_exit=False)
 
         if is_exit_order:
             reducible_qty, matched_position = _reducible_position_quantity(
@@ -1645,7 +1670,7 @@ class OrderRouter:
                 )
                 return _finalize_response(response)
 
-        reference_price = _resolve_reference_price(order_req_exec)
+        reference_price = _resolve_reference_price(order_req_exec, capital_check=True)
         instrument_meta = dashboard_bus.resolve_instrument_meta(
             symbol=order_req_exec.symbol,
             token=order_req_exec.symbol_token,

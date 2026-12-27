@@ -17,11 +17,6 @@ except Exception:  # pragma: no cover - optional in lightweight test environment
     SmartWebSocketV2 = None
 from app.core.signal_metrics import get_labeled_metrics
 
-try:  # websocket-client import path
-    from websocket._exceptions import WebSocketConnectionClosedException
-except Exception:  # pragma: no cover - fallback if path changes
-    WebSocketConnectionClosedException = Exception  # type: ignore
-
 logger = logging.getLogger(__name__)
 
 # Optimal batch size for Angel SmartAPI subscription (25 tokens per batch)
@@ -38,12 +33,25 @@ def _is_network_outage_error(message: str) -> bool:
         "connection timeout",
         "timed out",
         "connection closed",
+        "connection is already closed",
+        "connection to remote host was lost",
         "forcibly closed",
         "network is unreachable",
         "connection reset",
         "connection aborted",
     )
     return any(marker in text for marker in markers)
+
+
+def _socket_error_kind(error: object) -> str:
+    text = str(error).lower()
+    if any(term in text for term in ("getaddrinfo", "name or service not known", "name resolution")):
+        return "dns_failure"
+    if _is_network_outage_error(text):
+        return "network_failure"
+    if any(term in text for term in ("unauthorized", "token expired", "invalid token")):
+        return "authentication_failed"
+    return "stream_error"
 
 
 class _RepeatThrottleFilter(logging.Filter):
@@ -140,6 +148,8 @@ class SmartWebSocketRunner:
         self.state = WebSocketState()
         self._min_stable_seconds = 10
         self._subscription_lock = threading.RLock()
+        self._pending_session: Optional[tuple[str, str]] = None
+        self._failed_this_attempt = False
         self._pending_resubscribe: Optional[tuple] = None  # Queue for deferred resubscription
         self._connect_count: int = 0
         self._open_ts: float = 0.0
@@ -196,6 +206,20 @@ class SmartWebSocketRunner:
         self._last_error_message = message
         self._last_error_log_ts = now
 
+    def stage_session_for_reconnect(self, authorization: str, feed: str) -> None:
+        # Only the socket thread writes the SDK fields, before opening a connection.
+        with self._subscription_lock:
+            self._pending_session = (authorization, feed)
+
+    def _connection_failed(self, error: object) -> None:
+        kind = _socket_error_kind(error)
+        self.state.set_status("error", error=kind)
+        self._log_error_throttled(f"WebSocket error: {kind}", level=logging.WARNING)
+        # The SDK may report the same outage via callback and exception.
+        if not self._failed_this_attempt and _is_network_outage_error(str(error)):
+            self._failed_this_attempt = True
+            self._register_network_failure(str(error))
+
     def _register_network_failure(self, error_text: str) -> None:
         if not _is_network_outage_error(error_text):
             return
@@ -207,7 +231,7 @@ class SmartWebSocketRunner:
         )
         open_seconds = min(
             self._circuit_max_seconds,
-            self._circuit_base_seconds * (2 ** extra_failures),
+            self._circuit_base_seconds * (2 ** min(extra_failures, 30)),
         )
         circuit_until = time.monotonic() + open_seconds
         if circuit_until <= self._circuit_open_until_mono:
@@ -283,14 +307,14 @@ class SmartWebSocketRunner:
             logger.info(
                 "WebSocket closed (code=%s, reason=%s)",
                 close_status_code,
-                close_msg,
+                "provided" if close_msg else "unspecified",
             )
             try:
                 sws.on_close(wsapp, close_status_code, close_msg)
             except TypeError:
                 sws.on_close(wsapp)
             except Exception as exc:  # pragma: no cover - defensive logging
-                logger.error("on_close handler failed: %s", exc)
+                logger.error("on_close handler failed: %s", _socket_error_kind(exc))
 
         sws._on_close = _safe_close
 
@@ -302,6 +326,7 @@ class SmartWebSocketRunner:
             return
         with self._subscription_lock:
             self.state.set_status("connected")
+            self.state.last_error = None
             self._connect_count += 1
             self._open_ts = _time.monotonic()
             is_reconnect = self._connect_count > 1
@@ -417,7 +442,7 @@ class SmartWebSocketRunner:
                 self._pending_resubscribe = None  # Clear any pending resubscribe
                 return True
             except Exception as exc:
-            # Check for "Connection is already closed" - this needs immediate reconnect
+                # Check for "Connection is already closed" - this needs immediate reconnect
                 exc_str = str(exc).lower()
                 if "connection is already closed" in exc_str or "forcibly closed" in exc_str:
                     logger.error(
@@ -433,13 +458,13 @@ class SmartWebSocketRunner:
                         "Resubscribe failed after %d attempts: %s. "
                         "Will retry on next reconnection attempt.",
                         max_attempts,
-                        exc
+                        _socket_error_kind(exc)
                     )
                     logger.warning(
                         "stream_worker.reconnect_failed attempts=%d token_count=%d reason=%s",
                         max_attempts,
                         len(token_list) if token_list else 0,
-                        str(exc)[:200],
+                        _socket_error_kind(exc),
                     )
                     # Queue for retry instead of forcing reconnect
                     self._pending_resubscribe = (token_list, 0, max_attempts)
@@ -451,7 +476,7 @@ class SmartWebSocketRunner:
                     "Resubscribe attempt %d/%d failed: %s. Retrying in %ds...",
                     attempt + 1,
                     max_attempts,
-                    exc,
+                    _socket_error_kind(exc),
                     wait_seconds
                 )
 
@@ -484,7 +509,7 @@ class SmartWebSocketRunner:
                 logger.debug("Token subscribe successful for %d tokens", len(token_list))
                 return True
             except Exception as exc:  # pragma: no cover
-                logger.warning("Token subscribe failed: %s. Requesting reconnect.", exc)
+                logger.warning("Token subscribe failed: %s. Requesting reconnect.", _socket_error_kind(exc))
                 self.request_reconnect()
                 return False
     
@@ -516,7 +541,7 @@ class SmartWebSocketRunner:
                 return True
             return False
         except Exception as e:
-            logger.debug(f"Connection check failed: {e}")
+            logger.debug("Connection check failed type=%s", type(e).__name__)
             return False
 
     # Force a reconnect by closing the underlying socket.
@@ -530,7 +555,7 @@ class SmartWebSocketRunner:
             logger.warning("WebSocket reconnect requested.")
             self.sws.close_connection()
         except Exception as exc:  # pragma: no cover
-            logger.error("WebSocket reconnect request failed: %s", exc)
+            logger.error("WebSocket reconnect request failed: %s", _socket_error_kind(exc))
 
     # Flatten a token list payload into a unique string set.
     @staticmethod
@@ -583,7 +608,7 @@ class SmartWebSocketRunner:
                         len(removed_payload),
                     )
                 except Exception as exc:  # pragma: no cover - defensive log only
-                    logger.warning("Unsubscribe failed, keeping old labels alive: %s", exc)
+                    logger.warning("Unsubscribe failed, keeping old labels alive: %s", _socket_error_kind(exc))
 
             self.resubscribe(new_token_list)
             return removed_payload, unsub_ok
@@ -614,8 +639,7 @@ class SmartWebSocketRunner:
         self._user_on_close = on_close
 
         def _wrapped_error(wsapp, error):
-            self.state.set_status("error", error=str(error))
-            self._log_error_throttled(f"WebSocket error: {error}", level=logging.WARNING)
+            self._connection_failed(error)
             if self._user_on_error:
                 self._user_on_error(wsapp, error)
 
@@ -655,28 +679,18 @@ class SmartWebSocketRunner:
             connection_error = False
             try:
                 logger.info("Connecting WebSocket 2.0 for multi-instrument universe...")
+                self._failed_this_attempt = False
+                with self._subscription_lock:
+                    if self._pending_session is not None:
+                        self.sws.auth_token, self.sws.feed_token = self._pending_session
+                        self._pending_session = None
                 self.sws.connect()
-                self.state.set_status("connected")
-                # If we got here, connection was successful - keep it alive, don't close immediately
-                # The connection will be closed when we hit an exception or self._closed is True
-            except WebSocketConnectionClosedException as exc:
+                # SmartAPI runs a blocking loop. Only on_open proves a connection.
+                if self.state.status != "error":
+                    self.state.set_status("disconnected")
+            except Exception as exc:
                 connection_error = True
-                self.state.set_status("error", error=str(exc))
-                self._log_error_throttled(
-                    f"WebSocket connection closed unexpectedly: {exc}",
-                    level=logging.WARNING,
-                )
-                logger.debug("WebSocket closed exception details", exc_info=True)
-                self._register_network_failure(str(exc))
-            except Exception as exc:  # pragma: no cover - defensive logging
-                connection_error = True
-                self.state.set_status("error", error=str(exc))
-                self._log_error_throttled(
-                    f"WebSocket runner encountered an error: {exc}",
-                    level=logging.WARNING,
-                )
-                logger.debug("WebSocket runner exception details", exc_info=True)
-                self._register_network_failure(str(exc))
+                self._connection_failed(exc)
             finally:
                 # Only close connection if there was an error
                 # If connection succeeded, let it stay open - don't force close in finally!
@@ -693,7 +707,7 @@ class SmartWebSocketRunner:
                 break
 
             elapsed = time.monotonic() - start_ts
-            if elapsed >= self._min_stable_seconds:
+            if self._open_ts >= start_ts and time.monotonic() - self._open_ts >= self._min_stable_seconds:
                 backoff = 1.0  # reset after a stable run
                 self._consecutive_network_failures = 0
                 self._circuit_open_until_mono = 0.0
@@ -716,6 +730,6 @@ class SmartWebSocketRunner:
             logger.info("Closing WebSocket connection...")
             self.sws.close_connection()
         except Exception as exc:  # pragma: no cover - best effort close
-            logger.error("Error while closing WebSocket: %s", exc)
+            logger.error("Error while closing WebSocket: %s", _socket_error_kind(exc))
         finally:
             self.state.set_status("disconnected")

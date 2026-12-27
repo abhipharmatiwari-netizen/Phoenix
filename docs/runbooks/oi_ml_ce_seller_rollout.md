@@ -1,5 +1,12 @@
 # OI/ML CE Seller Rollout and Rollback Runbook
 
+> **Temporary LightGBM suspension.** Phoenix excludes LightGBM from the standard
+> image and refuses model training, export and scoring, including preloaded
+> models. Both scorer aliases are blocked. Keep OI/ML promotion on hold until
+> a patched version passes the dependency audit and the code guard is reviewed.
+> Dataset validation with `--dry-run` remains available. EMA20 is independent.
+> The model steps below apply only after the suspension is lifted.
+
 Status: promotion and rollback checklist for the intraday NIFTY OI/ML CE seller.
 Use this after the shadow sidecar gate in `oi_ml_shadow_sidecar.md` has fresh
 market-session evidence.

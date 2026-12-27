@@ -299,10 +299,25 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _refresh_stream_session(fresh, client_code, api_key, order_client, runner) -> str:
+    """Use one validated broker session for quotes, daily bars and the next socket."""
+    if not isinstance(fresh, dict) or not all(
+        isinstance(fresh.get(k), str) and fresh[k].strip()
+        for k in ("clientCode", "API_KEY", "jwtToken", "feedToken")
+    ):
+        raise ValueError("Incomplete broker session")
+    if fresh["clientCode"] != client_code or fresh["API_KEY"] != api_key:
+        raise ValueError("Broker session identity mismatch")
+    jwt = fresh["jwtToken"]
+    runner.stage_session_for_reconnect(f"Bearer {jwt}", fresh["feedToken"])
+    order_client.jwt_token = jwt
+    return jwt
+
+
 def _classify_universe_failure(exc: BaseException) -> str:
     err = str(exc or "")
     lowered = err.lower()
-    if any(marker.lower() in lowered for marker in _UNIVERSE_AUTH_ERROR_MARKERS):
+    if isinstance(exc, PermissionError) or any(marker.lower() in lowered for marker in _UNIVERSE_AUTH_ERROR_MARKERS):
         return "broker_auth"
     if "quote" in lowered or "ltp" in lowered:
         return "quote_fetch"
@@ -3980,13 +3995,14 @@ def stream_multi_instruments(
             trade_mode: str,
             tag: Optional[str],
             reason: Optional[str],
+            broker_unit_exit: bool,
         ) -> bool:
             if str(trade_mode or "").upper() not in {"LIVE", "SHADOW"}:
                 return False
             side_norm = str(side or "").upper()
             if side_norm not in {"BUY", "SELL"}:
                 return False
-            if int(quantity or 0) <= 0:
+            if type(quantity) is not int or quantity <= 0:
                 return False
 
             strategy_name_raw = str(strategy_name or "").strip()
@@ -4006,6 +4022,10 @@ def stream_multi_instruments(
                 stop_price=None,
                 tag=submit_tag or "RUNTIME_EXIT",
                 purpose=OrderPurpose.EXIT,
+                broker_unit_exit=broker_unit_exit,
+                require_position_evidence=True,
+                origin_execution_mode=trade_mode.upper(),
+                exit_reason=reason or submit_tag,
                 exchange=str(exchange or "").strip() or None,
                 symbol_token=str(symboltoken or "").strip() or None,
             )
@@ -4449,43 +4469,16 @@ def stream_multi_instruments(
         position_sync_blocked_min_interval,
     )
     try:
-        ws_error_log_throttle_seconds = max(
-            1.0, float(os.getenv("WS_APP_ERROR_LOG_THROTTLE_SECONDS", "15"))
-        )
-    except (TypeError, ValueError):
-        ws_error_log_throttle_seconds = 15.0
-    try:
         route_error_log_throttle_seconds = max(
             1.0, float(os.getenv("ROUTE_ERROR_LOG_THROTTLE_SECONDS", "30"))
         )
     except (TypeError, ValueError):
         route_error_log_throttle_seconds = 30.0
-    ws_error_state: Dict[str, Any] = {
-        "last_msg": None,
-        "last_ts": 0.0,
-        "suppressed": 0,
-    }
     route_error_state: Dict[str, Any] = {
         "last_msg": None,
         "last_ts": 0.0,
         "suppressed": 0,
     }
-
-    def _log_ws_error_throttled(message: str) -> None:
-        now_mono = time.monotonic()
-        if (
-            ws_error_state["last_msg"] == message
-            and (now_mono - float(ws_error_state["last_ts"]))
-            < ws_error_log_throttle_seconds
-        ):
-            ws_error_state["suppressed"] = int(ws_error_state["suppressed"]) + 1
-            return
-        suppressed = int(ws_error_state["suppressed"])
-        suffix = f" (suppressed {suppressed} repeats)" if suppressed else ""
-        logger.error("%s%s", message, suffix)
-        ws_error_state["suppressed"] = 0
-        ws_error_state["last_msg"] = message
-        ws_error_state["last_ts"] = now_mono
 
     def _log_route_error_throttled(message: str) -> None:
         now_mono = time.monotonic()
@@ -4782,10 +4775,6 @@ def stream_multi_instruments(
     def on_control(wsapp, msg: dict):
         logger.info("CONTROL: %s", msg)
 
-    # Log websocket errors.
-    def on_error(wsapp, error):
-        _log_ws_error_throttled(f"WebSocket error: {error}")
-
     # Log websocket close events.
     def on_close(wsapp):
         logger.info("WebSocket closed")
@@ -4823,7 +4812,6 @@ def stream_multi_instruments(
     runner.set_handlers(
         on_data=on_data,
         on_control=on_control,
-        on_error=on_error,
         on_close=on_close,
     )
 
@@ -4834,7 +4822,11 @@ def stream_multi_instruments(
         next_token_list: List[Dict[str, Any]],
         next_instrument_meta: Dict[str, Dict[str, Any]],
         next_label_to_underlying: Dict[str, str],
+        deferred: threading.Event,
     ) -> None:
+        if runner.state.status != "connected":
+            deferred.set()
+            return
         next_token_list = executed_tokens_tracker.extend_token_list(next_token_list)
         next_token_labels = _merge_executed_token_labels(next_token_labels, next_token_list)
         held_meta, next_token_labels, next_token_list = _retain_hub_position_quotes(
@@ -4843,11 +4835,6 @@ def stream_multi_instruments(
         old_token_list = instrument_state["token_list"]
         old_instrument_meta = instrument_state["instrument_meta"]
         subscriptions_changed = next_token_list != old_token_list
-        if subscriptions_changed and runner.state.status != "connected":
-            logger.warning(
-                "ATM refresh deferred while WebSocket status is %s", runner.state.status
-            )
-            return
         if (
             not subscriptions_changed
             and next_token_labels == token_labels_ref["map"]
@@ -4919,6 +4906,8 @@ def stream_multi_instruments(
                 if daily_levels_cache.coverage()["missing"]:
                     # Retry only missing indices on the normal universe refresh cycle.
                     refresh_daily_levels_cache()
+                    if daily_levels_cache.auth_expired:
+                        raise PermissionError("Daily reference authentication failed")
                 new_underlying_name_to_label = {
                     meta.get("underlying"): label
                     for label, meta in new_instrument_meta.items()
@@ -4946,13 +4935,9 @@ def stream_multi_instruments(
                     instrument_controller=instrument_controller,
                     underlying_label_for_label=_new_underlying_label_for_label,
                 )
-                _mark_universe_build_success(
-                    source="atm_refresh",
-                    instrument_count=len(new_instruments),
-                    token_exchange_count=len(new_token_list),
-                )
+                deferred = threading.Event()
                 event_queue.submit_and_wait(
-                    lambda new_instruments=list(new_instruments),
+                    lambda deferred=deferred, new_instruments=list(new_instruments),
                     next_token_labels=dict(new_token_labels),
                     new_token_list=list(new_token_list),
                     new_instrument_meta=dict(new_instrument_meta),
@@ -4960,6 +4945,7 @@ def stream_multi_instruments(
                         lbl: _new_underlying_label_for_label(lbl)
                         for lbl in new_instrument_meta
                     }: _apply_atm_refresh_changes(
+                        deferred=deferred,
                         next_instruments=new_instruments,
                         next_token_labels=next_token_labels,
                         next_token_list=new_token_list,
@@ -4969,28 +4955,26 @@ def stream_multi_instruments(
                     description="atm_refresh_apply",
                     timeout=max(30.0, float(refresh_interval)),
                 )
+                if deferred.is_set():
+                    raise RuntimeError("ATM refresh deferred during stream disconnect")
+                _mark_universe_build_success(
+                    source="atm_refresh",
+                    instrument_count=len(new_instruments),
+                    token_exchange_count=len(new_token_list),
+                )
             except Exception as exc:
                 _mark_universe_build_failure(source="atm_refresh", exc=exc)
-                err_str = str(exc)
-                is_auth_error = (
-                    "AG8001" in err_str
-                    or "invalid token" in err_str.lower()
-                    or "unauthorized" in err_str.lower()
-                    or "token expired" in err_str.lower()
-                )
-                if is_auth_error:
-                    logger.warning(
-                        "ATM refresh: JWT token appears expired (%s); re-logging in for fresh token",
-                        err_str[:120],
-                    )
+                if _classify_universe_failure(exc) == "broker_auth":
+                    logger.warning("ATM refresh authentication failed, requesting a new session")
                     try:
-                        fresh = angel_login_and_get_tokens()
-                        jwt_token = fresh["jwtToken"]
-                        logger.info("ATM refresh: re-login successful; will retry on next cycle")
+                        jwt_token = _refresh_stream_session(
+                            angel_login_and_get_tokens(), client_code, api_key, order_client, runner,
+                        )
+                        logger.info("ATM refresh session renewed, retrying on next cycle")
                     except Exception as login_exc:
-                        logger.error("ATM refresh: re-login failed: %s", login_exc)
+                        logger.error("ATM refresh login failed type=%s", type(login_exc).__name__)
                 else:
-                    logger.warning("ATM refresh failed: %s", exc)
+                    logger.warning("ATM refresh failed kind=%s", _classify_universe_failure(exc))
 
     # Periodically sync broker positions into the risk manager.
     def _lookup_recent_entry_submission(
