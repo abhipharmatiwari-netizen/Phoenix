@@ -1490,14 +1490,21 @@ async def admin_health_summary(ctx: AdminContext = Depends(get_admin_context)) -
     return _build_docker_health_summary()
 
 
+def _execution_viewer(ctx: AdminContext = Depends(get_admin_context)) -> AdminContext:
+    # Even development mode must not grant anonymous access to an account.
+    if ctx.auth_source not in {"admin_key", "admin_hmac", "bearer"}:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    ctx.require_role(AdminRole.READONLY)
+    return ctx
+
+
 @app.get("/admin/execution-evidence")
 def account_execution_evidence(
-    ctx: AdminContext = Depends(get_admin_context),
+    ctx: AdminContext = Depends(_execution_viewer),
     tenant: TenantContext = Depends(get_tenant_context),
 ):
     from app.dashboard.execution_evidence import execution_evidence
 
-    ctx.require_role(AdminRole.READONLY)
     if not get_hub_runtime.cache_info().currsize:
         return JSONResponse({"detail": "Runtime unavailable"}, status_code=503,
                             headers={"Cache-Control": "no-store"})

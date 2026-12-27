@@ -115,7 +115,14 @@ def test_endpoint_requires_authentication_and_tenant_before_reading_runtime(case
     client = TestClient(server.app)
     path = "/admin/execution-evidence"
     headers = {"X-Tenant-Id": case.tenant}
-    assert client.get(path, headers=headers).status_code in (401, 403)
+    with monkeypatch.context() as local:
+        local.setattr(auth, "_is_auth_required", lambda: False)
+        local.setattr(auth, "get_tenant", lambda _: pytest.fail("anonymous tenant lookup"))
+        assert client.get(path, headers=headers).status_code == 401
+    with monkeypatch.context() as deployed:
+        deployed.setattr(auth, "_is_auth_required", lambda: True)
+        deployed.setattr(auth, "get_settings", lambda: SimpleNamespace(admin_api_key="fixture"))
+        assert client.get(path, headers=headers).status_code == 401
     case.ctx.auth_source = "bearer"
     case.ctx.role = auth.AdminRole.READONLY
     monkeypatch.setitem(server.app.dependency_overrides, server.get_admin_context, lambda: case.ctx)
