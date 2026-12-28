@@ -231,7 +231,8 @@ async def test_pending_restart_stale_quote_then_reprice_once(monkeypatch, tmp_pa
     monkeypatch.setenv("SHADOW_FEE_PER_UNIT", "3")
     client = ShadowBrokerClient(ACCOUNT, clock=clock)
     assert (await client.get_orders())[0].status == "PARTIALLY_FILLED"
-    assert (await client.get_positions()).positions[0].quantity == -30
+    restored, = (await client.get_positions()).positions
+    assert (restored.quantity, restored.symbol_token) == (-30, ENTRY.symbol_token)
     dashboard_bus.record_tick(LABEL, 110, clock.now_utc())
     assert (await client.get_positions()).positions[0].quantity == -60
     for broker in (client, ShadowBrokerClient(ACCOUNT, clock=clock)):

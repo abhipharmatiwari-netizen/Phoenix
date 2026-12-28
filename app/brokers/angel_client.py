@@ -962,6 +962,8 @@ class AngelBrokerClient(BrokerClient):
                     quantity=qty,
                     avg_price=avg_price,
                     product_type=product_type,
+                    symbol_token=str(pos.get("symboltoken") or pos.get("symbolToken")
+                                     or pos.get("symbol_token") or "").strip() or None,
                 )
             )
         return results

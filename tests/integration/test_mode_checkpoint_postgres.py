@@ -742,6 +742,18 @@ async def test_phase4_durable_booking_recovery_and_eod(phase4_database, monkeypa
                                              execution_mode=mode, virtual=virtual)])
     assert (await c.router.recover_submission_outbox())["rehydrated"] == 1
     assert [r.broker_order_id for r in c.outbox.list_active_submissions()] == ["b2"]
+    # A competing risk exit has its own submission key and can outlive the
+    # in-memory ownership watchdog. The recovered cover still owns this leg.
+    clock.advance(timedelta(seconds=330))
+    fresh(c, held)
+    _, retry = await c.router.submit_order(
+        **scope, strategy_id=owner, order_req=replace(
+            sent, tag="KILL_SWITCH_EXIT", idempotency_key="separate-protection",
+            quantity=30, broker_unit_exit=True, require_position_evidence=True,
+        ),
+    )
+    assert (retry.status, retry.message) == ("REJECTED", "exit_already_in_flight")
+    runner.place_order.assert_awaited_once()
     c.state.set_orders(account, [])
     await eod(c).maybe_force_exit_all([runner])
     runner.place_order.assert_awaited_once()

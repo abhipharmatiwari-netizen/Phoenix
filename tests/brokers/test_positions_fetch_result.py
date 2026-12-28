@@ -78,3 +78,12 @@ def test_get_positions_returns_BLOCKED_on_200_html_request_rejected():
     assert result.http_status == 200
     assert result.retry_after_seconds is not None
     assert result.retry_after_seconds >= 30.0
+
+
+def test_position_snapshot_keeps_broker_instrument_token():
+    client = AngelBrokerClient(_dummy_account(), _dummy_secrets())
+    row = dict(tradingsymbol="BANKNIFTY29DEC2662300CE", netqty="-30", avgprice="510.10")
+    for spelling in ("symboltoken", "symbolToken", "symbol_token"):
+        position, = client._extract_positions([{**row, spelling: "123"}])
+        assert position.symbol_token == "123"
+    assert client._extract_positions([row])[0].symbol_token is None

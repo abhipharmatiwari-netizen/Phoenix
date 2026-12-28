@@ -11,6 +11,7 @@ import logging
 from enum import Enum
 from typing import Dict, FrozenSet, Optional
 
+from app.brokers.base import OrderStatus
 from app.orders.order_outbox import (
     OUTBOX_STATUS_ACKED,
     OUTBOX_STATUS_PENDING,
@@ -407,6 +408,26 @@ def to_outbox_status(state: OrderLifecycleState) -> str:
     return _LIFECYCLE_TO_OUTBOX.get(state, OUTBOX_STATUS_ACKED)
 
 
+def exit_report_matches(
+    report: OrderStatus, *, symbol: str, side: str, product: str | None, units: int,
+) -> bool:
+    """A matching broker ID alone cannot establish which exposure was reduced."""
+    def normalized(field: object) -> str:
+        return str(getattr(field, "value", field) or "").strip().upper()
+
+    try:
+        quantity = int(str(report.quantity))
+        filled = int(str(report.filled_quantity))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return (
+        quantity == units > 0 and 0 <= filled <= units
+        and normalized(report.symbol) == normalized(symbol)
+        and normalized(report.side) == normalized(side)
+        and normalized(report.product_type) == normalized(product)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Module exports
 # ---------------------------------------------------------------------------
@@ -424,4 +445,5 @@ __all__ = [
     "is_terminal_fill",
     "classify_broker_status",
     "to_outbox_status",
+    "exit_report_matches",
 ]
