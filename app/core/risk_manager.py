@@ -35,6 +35,7 @@ from app.brokers.base import (
     ProductType,
     TimeInForce,
     OrderPurpose,
+    position_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -3094,6 +3095,7 @@ class RiskManager:
         if broker_positions is None:
             return None
         broker_qty = {}
+        broker_tokens: dict[str, set[str]] = {}
         verified_intraday = set()
         for position in broker_positions:
             net_qty = self._position_net_qty_for_flat_check(position)
@@ -3117,6 +3119,7 @@ class RiskManager:
                 else:
                     verified_intraday.discard(key)
                 broker_qty[key] = broker_qty.get(key, 0) + net_qty
+                broker_tokens.setdefault(key, set()).update(position_tokens(position))
 
         pnl_engine = getattr(runtime, "pnl_engine", None)
         pnl_state_store = getattr(pnl_engine, "_state_store", None)
@@ -3171,7 +3174,13 @@ class RiskManager:
                     and owner and not owner.startswith("__")):
                 exit_legs.append((owner, symbol, leg.qty))
             ledger_qty[symbol] = ledger_qty.get(symbol, 0) + leg.qty
-            mark, _ = dashboard_bus.get_fresh_contract_price(symbol=symbol, as_of=now)
+            tokens = broker_tokens.get(symbol, set())
+            if len(tokens) > 1:
+                complete = False
+                continue
+            mark, _ = dashboard_bus.get_fresh_contract_price(
+                symbol=symbol, token=next(iter(tokens), None), as_of=now,
+            )
             if (mark is None or not math.isfinite(mark) or mark <= 0
                     or not math.isfinite(leg.average_price) or leg.average_price <= 0):
                 complete = False

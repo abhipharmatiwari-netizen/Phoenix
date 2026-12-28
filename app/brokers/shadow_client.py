@@ -423,6 +423,7 @@ class ShadowBrokerClient(BrokerClient):
 
         self._gross_realized_pnl += self._apply_fill_to_positions(
             symbol=row.symbol, product_type=ProductType(row.product_type), side=side, qty=qty, fill_price=price,
+            symbol_token=pending.token,
         )
         if row.symbol in self._positions:
             self._margin[row.symbol] = max(0.0, previous - released) + added
@@ -604,6 +605,7 @@ class ShadowBrokerClient(BrokerClient):
         side: OrderSide,
         qty: int,
         fill_price: float,
+        symbol_token: str | None = None,
     ) -> float:
         if qty <= 0 or fill_price <= 0:
             return 0.0
@@ -645,6 +647,11 @@ class ShadowBrokerClient(BrokerClient):
                     symbol=symbol,
                     quantity=new_qty,
                     avg_price=float(new_avg),
+                    symbol_token=(
+                        current.symbol_token or symbol_token
+                        if current and current_qty * new_qty > 0
+                        else symbol_token
+                    ),
                     product_type=product_type,
                     # Scaling or reducing a holding keeps its original trailing
                     # peak. Flat-to-open and direction changes start a new one.
@@ -790,6 +797,7 @@ class ShadowBrokerClient(BrokerClient):
                         avg_price=float(row.get("avg_price") or 0.0),
                         product_type=product_type,
                         entry_ts=str(row.get("entry_ts") or "") or None,
+                        symbol_token=str(row.get("symbol_token") or "").strip() or None,
                         execution_mode=row.get("execution_mode"),
                         virtual=row.get("virtual") is True,
                     )
@@ -866,6 +874,7 @@ class ShadowBrokerClient(BrokerClient):
                                 else str(pos.product_type)
                             ),
                             "entry_ts": pos.entry_ts,
+                            "symbol_token": pos.symbol_token,
                             "execution_mode": pos.execution_mode,
                             "virtual": pos.virtual,
                         }

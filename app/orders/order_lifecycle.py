@@ -41,6 +41,7 @@ from app.orders.order_outbox import OrderSubmissionOutbox, PostgresOrderSubmissi
 from app.orders.order_state import (
     OrderLifecycleState,
     classify_broker_status,
+    exit_report_matches,
     is_terminal,
     validate_order_transition,
 )
@@ -394,6 +395,7 @@ class OrderLifecycleService:
                 "|".join(
                     [
                         broker_order_id,
+                        str(order.symbol), str(order.side), str(order.product_type),
                         str(order.status or "").upper(),
                         str(order.filled_quantity if order.filled_quantity is not None else ""),
                         str(order.quantity if order.quantity is not None else ""),
@@ -1048,6 +1050,21 @@ class OrderLifecycleService:
         ctx.position_scope_key = scope
         return scope
 
+    def has_pending_exit(
+        self, *, tenant_id: TenantId, broker_account_id: BrokerAccountId,
+        execution_mode: str, request: OrderRequest,
+    ) -> bool:
+        """An acknowledged cover survives the ownership watchdog until reconciled."""
+        symbol = request.symbol.strip().upper()
+        return any(
+            ctx.tenant_id == tenant_id and ctx.broker_account_id == broker_account_id
+            and ctx.execution_mode in (None, execution_mode)
+            and ctx.purpose == "EXIT" and ctx.side == request.side.value
+            and ctx.symbol.strip().upper() == symbol
+            and ctx.product_type in (None, request.product_type.value)
+            for ctx in list(self._contexts.values())
+        )
+
     def has_pending_account(self, account: BrokerAccountId) -> bool:
         return any(ctx.broker_account_id == account for ctx in list(self._contexts.values()))
 
@@ -1685,6 +1702,7 @@ class OrderLifecycleService:
                                 pos.get("product_type") or pos.get("producttype")
                             ),
                             entry_ts=pos.get("entry_ts") or pos.get("entryTs"),
+                            symbol_token=pos.get("symbol_token") or pos.get("symboltoken"),
                             execution_mode=pos.get("execution_mode"),
                             virtual=pos.get("virtual"),
                         )
@@ -1705,6 +1723,7 @@ class OrderLifecycleService:
                     avg_price=float(avg_open_price or 0.0),
                     product_type=product_type,
                     entry_ts=entry_ts,
+                    symbol_token=ctx.contract_key.broker_token if ctx.contract_key else None,
                     execution_mode=ctx.execution_mode,
                     virtual=ctx.execution_mode == "SHADOW" if ctx.execution_mode else None,
                 )
@@ -1907,6 +1926,11 @@ class OrderLifecycleService:
             return
         if _fill_mode_conflict(ctx.execution_mode, order):
             logger.error("order_snapshot_execution_mode_conflict: retaining pending submission")
+            return
+        if ctx.purpose == "EXIT" and not exit_report_matches(
+            order, symbol=ctx.symbol, side=ctx.side, product=ctx.product_type, units=ctx.fallback_qty,
+        ):
+            logger.error("exit_snapshot_mismatch: retaining pending submission for reconciliation")
             return
         observed_state = classify_broker_status(order.status)
         observed_filled_qty = _positive_int(order.filled_quantity)

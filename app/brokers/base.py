@@ -164,6 +164,17 @@ class Position:
     entry_ts: Optional[str] = None
     execution_mode: Optional[str] = None
     virtual: Optional[bool] = None
+    symbol_token: Optional[str] = None
+
+
+def position_tokens(position: object) -> set[str]:
+    """Collect explicit contract identifiers, including legacy snapshot spellings."""
+    tokens = set()
+    for field in ("symbol_token", "symboltoken", "symbolToken", "instrument_token", "token"):
+        value = position.get(field) if isinstance(position, dict) else getattr(position, field, None)
+        if value is not None and str(value).strip():
+            tokens.add(str(value).strip())
+    return tokens
 
 
 @dataclass
@@ -201,6 +212,7 @@ __all__ = [
     "OrderResponse",
     "OrderStatus",
     "Position",
+    "position_tokens",
     "Balance",
     "PositionsFetchResult",
     "BrokerClient",

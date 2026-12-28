@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from app.brokers.base import OrderPurpose, OrderRequest, OrderResponse, reported_order_fees
+from app.brokers.base import OrderPurpose, OrderRequest, OrderResponse, position_tokens, reported_order_fees
 from app.config.runtime_config import get_runtime_settings
 from app.config.settings import get_settings
 from app.core.clock import IClock, SystemClock
@@ -67,6 +67,7 @@ from app.orders.order_outbox import (
 )
 from app.orders.order_state import (
     classify_broker_status,
+    exit_report_matches,
     OrderLifecycleState,
     is_terminal,
     is_terminal_fill,
@@ -389,6 +390,9 @@ def _matches_order_symbol(position: object, order_req: OrderRequest) -> bool:
     pos_symbol = _position_symbol(position).upper()
     order_symbol = str(order_req.symbol or "").strip().upper()
     if not pos_symbol or not order_symbol:
+        return False
+    tokens = position_tokens(position)
+    if len(tokens) > 1 or (tokens and order_req.symbol_token and str(order_req.symbol_token).strip() not in tokens):
         return False
     return pos_symbol == order_symbol
 
@@ -1588,6 +1592,16 @@ class OrderRouter:
         order_req_exec = replace(order_req_for_exec, quantity=int(broker_qty), broker_unit_exit=False)
 
         if is_exit_order:
+            # A delayed or partial cover can outlive the submit-time ownership lock.
+            # Never size a second order from a snapshot that still includes that leg.
+            if self._order_lifecycle is not None and self._order_lifecycle.has_pending_exit(
+                tenant_id=tenant_id, broker_account_id=broker_account_id,
+                execution_mode=runner_mode, request=order_req_exec,
+            ) is True:
+                logger.warning("OrderRouter: exit_already_in_flight for %s", order_req_exec.symbol)
+                return _finalize_response(OrderResponse(
+                    broker_order_id="", status="REJECTED", message="exit_already_in_flight",
+                ))
             reducible_qty, matched_position = _reducible_position_quantity(
                 positions,
                 order_req_exec,
@@ -2035,6 +2049,16 @@ class OrderRouter:
                 orders=list(snapshot_orders or []),
             )
             if matched_order is not None:
+                req = record.as_order_request()
+                if req.is_exit_order and not exit_report_matches(
+                    matched_order, symbol=req.symbol, side=req.side.value, product=req.product_type.value,
+                    units=req.quantity,
+                ):
+                    logger.error("exit_snapshot_mismatch: refusing to adopt conflicting broker report")
+                    if record.status == "ACKED":
+                        self._rehydrate_lifecycle_from_outbox(record=record)
+                    summary["deferred"] += 1
+                    continue
                 if _mode_evidence_conflicts(matched_order, runner_mode):
                     logger.error(
                         "outbox_execution_mode_conflict: deferring incompatible snapshot in %s",
