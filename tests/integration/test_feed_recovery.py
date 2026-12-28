@@ -339,3 +339,30 @@ def test_dec23_feed_gap_session_expiry_and_restart(case, tmp_path):
         assert result["kill_switch_activated"]
         assert allowed(OrderPurpose.ENTRY) == (False, "kill_switch_active")
     covers.assert_called_once()
+
+
+@pytest.mark.parametrize("terminal", ["CANCELLED", "FILLED"])
+def test_delayed_carry_forward_exit_accepts_angel_spelling_only_for_same_product(case, terminal):
+    c = case
+    c.isolate()
+    service = OrderLifecycleService(state_store=c.state, pnl_engine=c.pnl, clock=c.clock,
+                                    processed_store=InMemoryProcessedTradeStore())
+    cover = replace(COVER, product_type=ProductType.CARRY_FORWARD, origin_execution_mode=c.mode)
+    entry = replace(cover, purpose=OrderPurpose.ENTRY, side=OrderSide.SELL, broker_unit_exit=False,
+                    require_position_evidence=False, exit_reason=None)
+    key, _ = derive_contract_key(cover)
+    scope = dict(**SCOPE, strategy_id=OWNER, contract_key=key)
+    mode = dict(execution_mode=c.mode, virtual=c.virtual)
+    service.register_submission(**scope, hub_order_id="entry", order_req=entry,
+                                response=OrderResponse("entry", "FILLED", "fixture", 60, 510, **mode))
+    service.register_submission(**scope, hub_order_id="cover", order_req=cover,
+                                response=OrderResponse("cover", "OPEN", "pending", **mode))
+    filled = terminal == "FILLED"
+    report = OrderStatus("cover", SYMBOL, "BUY", terminal, "MARKET", "CARRYFORWARD",
+                         60, 60 if filled else 0, 520 if filled else None, **mode)
+    for product in ("INTRADAY", "DELIVERY", "", "UNKNOWN"):
+        service.process_observed_order_status("fixture", replace(report, product_type=product))
+        assert service.has_pending_exit(**SCOPE, execution_mode=c.mode, request=cover)
+    service.process_observed_order_status("fixture", report)
+    assert not service.has_pending_account("fixture")
+    assert c.pnl.get_current_realized_pnl("fixture", "fixture") == pytest.approx(-600 if filled else 0)

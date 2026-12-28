@@ -415,6 +415,11 @@ def exit_report_matches(
     def normalized(field: object) -> str:
         return str(getattr(field, "value", field) or "").strip().upper()
 
+    def canonical_product(field: object) -> str:
+        # Angel order snapshots use CARRYFORWARD. Keep unknown products distinct.
+        value = normalized(field)
+        return "CARRY_FORWARD" if value in {"CARRYFORWARD", "CARRY FORWARD"} else value
+
     try:
         quantity = int(str(report.quantity))
         filled = int(str(report.filled_quantity))
@@ -424,7 +429,7 @@ def exit_report_matches(
         quantity == units > 0 and 0 <= filled <= units
         and normalized(report.symbol) == normalized(symbol)
         and normalized(report.side) == normalized(side)
-        and normalized(report.product_type) == normalized(product)
+        and canonical_product(report.product_type) == canonical_product(product)
     )
 
 
