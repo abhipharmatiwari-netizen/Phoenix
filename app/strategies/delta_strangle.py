@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from app.core.order_client import AngelOrderClient
 from app.core.risk_manager import RiskManager
 from app.core.signal_metrics import NON_SUBMITTED_STATUSES
+from app.core.shadow_stream_positions import confirmed_closed
 from app.strategies.base import BaseStrategy
 from app.config.settings import get_settings
 from app.config.boot_config import StrategyValueResolver
@@ -125,6 +126,7 @@ class DeltaStrangleStrategy(BaseStrategy):
         self.otm_steps = otm_steps
         self.max_hold_minutes = max_hold_minutes
         self._unpaired: set[str] = set()
+        self._entry_order_ids: dict[str, str] = {}
         self._next_entry_attempt = 0.0
         self._held_meta: dict[str, dict] = {}
 
@@ -501,6 +503,8 @@ class DeltaStrangleStrategy(BaseStrategy):
                 symbol_token=symbol_token,
             )
             self.open_legs[label] = leg
+            if entry.get("shadow_entry_order_id"):
+                self._entry_order_ids[label] = entry["shadow_entry_order_id"]
             self._order_identity_by_label[label] = {
                 "broker_symbol": leg.broker_symbol,
                 "exchange": leg.exchange,
@@ -531,6 +535,10 @@ class DeltaStrangleStrategy(BaseStrategy):
         if not hasattr(self, "last_price"):
             self.last_price = {}
         self.last_price[label] = ltp
+        for held, leg in list(self.open_legs.items()):
+            if confirmed_closed(self.risk_manager, held, self._entry_order_ids.get(held),
+                                leg.broker_symbol, self._strategy_id):
+                self._forget_leg(held)
         if self.open_legs and label in self.open_legs:
             self._maybe_exit_leg(label, ltp)
         if self.max_hold_minutes and label == self.underlying_label:
@@ -802,7 +810,17 @@ class DeltaStrangleStrategy(BaseStrategy):
             )
             return False
 
+        if purpose == OrderPurpose.ENTRY and self.trade_mode == "SHADOW":
+            self._entry_order_ids[label] = str(getattr(response, "broker_order_id", "") or "")
         return True
+
+    def _forget_leg(self, label: str) -> None:
+        self.open_legs.pop(label, None)
+        self._entry_order_ids.pop(label, None)
+        self._order_identity_by_label.pop(label, None)
+        self._held_meta.pop(label, None)
+        self._unpaired.discard(label)
+        self._reset_exit_retry_state(label)
 
     # Exit a leg and remove it from state.
     def _exit_leg(self, leg: OpenLeg, *, reason: str, ltp: float) -> bool:
@@ -898,11 +916,8 @@ class DeltaStrangleStrategy(BaseStrategy):
                     wait_s,
                 )
             return False
-        self._reset_exit_retry_state(leg.label)
         if ok:
-            self.open_legs.pop(leg.label, None)
-            self._held_meta.pop(leg.label, None)
-            self._unpaired.discard(leg.label)
+            self._forget_leg(leg.label)
         return ok
 
     # Check SL/TP conditions for an open leg.

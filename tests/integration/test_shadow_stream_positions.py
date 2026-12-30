@@ -202,6 +202,67 @@ def test_478_restart_and_account_protection(case, monkeypatch):
     assert stream.recover_closed(case.risk, case.hub) == 0
 
 
+@pytest.mark.parametrize("different_order", [True, False])
+def test_deferred_recovery_retires_only_the_original_restored_leg(case, monkeypatch, different_order):
+    cur, row = seed_stale(case, monkeypatch)
+    case.risk.open_positions.clear()
+    case.risk.restored_positions.clear()
+    fill(case)
+    restored = case.manager()
+    strategy = DeltaStrangleStrategy(restored.instrument_meta, risk_manager=restored,
+                                    env_prefix="BANKNIFTY_", underlying_label="BANKNIFTY_IDX",
+                                    max_hold_minutes=40)
+    assert LABEL in strategy.open_legs
+    strategy._place_order = Mock(side_effect=AssertionError("unexpected exit"))
+    strategy.selector_entries_allowed = False
+    cur.fetchall.return_value = [row]
+    case.store.set_positions("a", [])
+    assert stream.recover_closed(restored, case.hub) == 1
+    if different_order:
+        strategy._entry_order_ids[LABEL] = "later-opening"
+    strategy.on_tick(LABEL, 100)
+    assert (LABEL in strategy.open_legs) is different_order
+    if not different_order:
+        strategy.on_tick("BANKNIFTY_IDX", 63400)
+        assert not strategy._order_identity_by_label
+    strategy._place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("owner", ["put_momentum_scalper", "exclusive_nifty_ce_buy"])
+def test_signal_strategy_retires_confirmed_hub_exit_on_next_tick(case, monkeypatch, owner):
+    from app.strategies.put_momentum_scalper import PutMomentumScalperStrategy
+    from app.strategies.exclusive_nifty_ce_buy import ExclusiveNiftyCeBuyStrategy
+    monkeypatch.setattr("app.strategies.exclusive_nifty_ce_buy.build_exclusive_nifty_ce_indicator_store",
+                        lambda **kwargs: None)
+    fill(case, strategy=owner)
+    case.risk.open_positions[LABEL]["strategy_context"].update(
+        stop_price=90, partial_tp=110, final_tp=120, breakdown_high=63500,
+        entry_underlying_price=63400, entry_atr=12, sl_price=90, target_price=125,
+    )
+    case.risk._persist_state()
+    restored = case.manager()
+    cls = PutMomentumScalperStrategy if owner == "put_momentum_scalper" else ExclusiveNiftyCeBuyStrategy
+    strategy = cls(restored.instrument_meta, None, restored, env_prefix="BANKNIFTY_",
+                   underlying_label="BANKNIFTY_IDX")
+    assert strategy.state.position.entry_order_id == "opening"
+    strategy._exit_position = Mock()
+    strategy._adaptive_policy.mark_position_closed = Mock()
+    if owner == "exclusive_nifty_ce_buy":
+        strategy.cooldown_bars_cfg = 4
+        strategy.state.ema_fail_count = 2
+        strategy.state.pending_entry_at = datetime.now(timezone.utc)
+    case.hub.iter_legacy_risk_managers = lambda: [("a", restored)]
+    fill(case, "exit", exit=True, strategy=owner)
+    strategy.on_tick(LABEL, 80)
+    assert strategy.state.position is None
+    strategy._exit_position.assert_not_called()
+    strategy._adaptive_policy.mark_position_closed.assert_called_once()
+    if owner == "exclusive_nifty_ce_buy":
+        assert strategy.state.cooldown_bars == 4
+        assert strategy.state.ema_fail_count == 0
+        assert strategy.state.pending_entry_at is None
+
+
 @pytest.mark.parametrize("reason", ["duplicate", "different entry", "partial", "pending", "mode", "position",
                                     "stale orders", "db error", "hold", "unknown"])
 def test_recovery_preserves_unproven_exposure(case, monkeypatch, reason):
@@ -245,3 +306,58 @@ def test_rejected_first_leg_has_backoff(case, monkeypatch):
     clock.return_value = 61.1
     d.on_tick("BANKNIFTY_IDX", 63400)
     assert d._place_order.call_count == 2
+
+
+def test_intraday_strangle_external_covers_without_duplicate_orders(case, monkeypatch):
+    """30 Dec SHADOW sequence. Both trailing exits have no position label."""
+    from dataclasses import replace
+
+    ce, pe = "BANKNIFTY_OTM_CE_62800", "BANKNIFTY_OTM_PE_62400"
+    prices = {ce: 1074.0, pe: 796.95}
+    meta = {label: dict(underlying="BANKNIFTY", exchange="NFO", token=str(i), lot_size=30,
+                        kind="OTM_" + right, symbol=f"BANKNIFTY25JAN27{strike}{right}")
+            for i, (label, right, strike) in enumerate([(ce, "CE", 62800), (pe, "PE", 62400)], 1)}
+    case.risk.instrument_meta = meta
+    strategy = DeltaStrangleStrategy(meta, risk_manager=case.risk, env_prefix="BANKNIFTY_",
+                                     underlying_label="BANKNIFTY_IDX", entry_start_ist="00:00",
+                                     entry_end_ist="23:59", otm_steps=1, max_hold_minutes=40)
+
+    def booked(req, oid, price, owner):
+        req = replace(req, quantity=30, origin_execution_mode="SHADOW")
+        key, reason = derive_contract_key(req)
+        assert key, reason
+        response = OrderResponse(broker_order_id=oid, status="FILLED", message="fixture",
+                                 filled_quantity=30, average_price=price, virtual=True, execution_mode="SHADOW")
+        case.service.register_submission(
+            tenant_id="t", broker_account_id="a", strategy_id=owner, ownership_strategy_id=DELTA,
+            hub_order_id="hub-" + oid, contract_key=key, order_req=req, response=response,
+        )
+        return response
+
+    requests = {}
+    def submit(*, strategy_id, order_req):
+        assert order_req.purpose == OrderPurpose.ENTRY
+        label = order_req.position_label
+        assert label not in requests
+        requests[label] = order_req
+        return booked(order_req, "opening-" + label, prices[label], strategy_id)
+
+    monkeypatch.setattr("app.strategies.delta_strangle.place_order_via_bridge", submit)
+    for label, price in prices.items():
+        strategy.on_tick(label, price)
+    strategy.on_tick("BANKNIFTY_IDX", 62600)
+    assert set(strategy.open_legs) == set(case.risk.open_positions) == {ce, pe}
+
+    for label, price in ((pe, 785.45), (ce, 1065.4)):
+        cover = replace(requests[label], side=OrderSide.BUY, purpose=OrderPurpose.EXIT,
+                        position_label=None, strategy_context=None)
+        booked(cover, "exit-" + label, price, "system::position_trailing_lock")
+        # Even a subsequent stop-triggering quote must not send a second BUY.
+        strategy.on_tick(label, prices[label] * 2)
+        assert label not in strategy.open_legs
+        assert set(strategy.open_legs) == set(case.risk.open_positions)
+
+    for _ in range(250):
+        strategy.on_tick("BANKNIFTY_IDX", 62600)
+    assert len(requests) == 2 and case.processed.claim_and_book.call_count == 4
+    assert not case.risk.open_positions and not case.manager().restored_positions
