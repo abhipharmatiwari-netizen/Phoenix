@@ -2711,6 +2711,22 @@ def stream_multi_instruments(
     )
     risk_manager.current_trade_mode = trade_mode.upper()
     risk_manager.set_operating_mode(_stream_operating_mode_str)
+    risk_manager.shadow_fill_projection = (
+        trade_mode == "SHADOW" and _stream_operating_mode_str == "HUB_AUTHORITATIVE"
+        and os.getenv("PHOENIX_SHADOW_ROTATION") == "true"
+    )
+    if risk_manager.restored_positions:
+        from app.core.shadow_stream_positions import validate_restored_scope
+
+        validate_restored_scope(risk_manager)
+    if risk_manager.shadow_fill_projection and risk_manager.restored_positions:
+        from app.core.shadow_stream_positions import try_recovery
+        from app.hub.runtime import get_hub_runtime
+
+        # Stream startup can precede Hub initialization. In that case the
+        # account runner retries after its next successful order snapshot.
+        if get_hub_runtime.cache_info().currsize:
+            try_recovery(risk_manager, get_hub_runtime())
     risk_manager.attach_maintenance(maintenance)
     dashboard_bus.bootstrap_positions(risk_manager.open_positions)
     dashboard_bus.set_realized_pnl(risk_manager.realized_pnl)

@@ -400,6 +400,8 @@ class HubRuntime:
                 runner.request_post_trade_sync()
 
         self.order_lifecycle.on_order_activity = _refresh_after_submission
+        if self.pnl_execution_mode == "SHADOW":
+            self.order_lifecycle.on_shadow_position_fill = self._project_shadow_fill
         from app.orders.position_authority_recovery import (
             auto_recover_broker_flat_zero_qty_records,
         )
@@ -407,12 +409,20 @@ class HubRuntime:
         def _position_authority_auto_recovery(
             *, tenant_id: Any = None, broker_account_id: Any = None,
         ) -> dict[str, Any]:
-            return auto_recover_broker_flat_zero_qty_records(
+            result = auto_recover_broker_flat_zero_qty_records(
                 lifecycle=self.order_lifecycle,
                 state_store=self.state_store,
                 broker_account_id=broker_account_id,
                 actor="system:account_runner_position_sync",
             )
+            if self.pnl_execution_mode == "SHADOW":
+                from app.core.shadow_stream_positions import try_recovery
+
+                for account, manager in self.iter_legacy_risk_managers():
+                    if (account == broker_account_id and getattr(manager, "tenant_id", None) == tenant_id
+                            and getattr(manager, "restored_positions", None)):
+                        try_recovery(manager, self)
+            return result
 
         self.hub.set_position_authority_auto_recovery(
             _position_authority_auto_recovery
@@ -1043,6 +1053,15 @@ class HubRuntime:
                 self._legacy_kill_switch_first_active_at = now_utc
             elif not new_active:
                 self._legacy_kill_switch_first_active_at = None
+
+    def _project_shadow_fill(self, ctx, record) -> None:
+        from app.core.shadow_stream_positions import project_fill
+
+        if self.pnl_execution_mode != "SHADOW" or ctx.execution_mode != "SHADOW":
+            return
+        for account, manager in self.iter_legacy_risk_managers():
+            if account == str(ctx.broker_account_id):
+                project_fill(manager, ctx, record)
 
     def _refresh_account_loss(self, tenant_id, broker_account_id) -> str | None:
         """Check the registered account before entry even between stream ticks."""

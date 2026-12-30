@@ -125,6 +125,7 @@ class DeltaStrangleStrategy(BaseStrategy):
         self.otm_steps = otm_steps
         self.max_hold_minutes = max_hold_minutes
         self._unpaired: set[str] = set()
+        self._next_entry_attempt = 0.0
         self._held_meta: dict[str, dict] = {}
 
         self.ce_override = self._env("DELTA_CE_LABEL")
@@ -436,6 +437,8 @@ class DeltaStrangleStrategy(BaseStrategy):
             )
             entry_price = parse_non_negative_float(entry.get("entry_price"))
             broker_qty = parse_positive_int(entry.get("qty"))
+            if entry.get("shadow_entry_order_id"):
+                broker_qty = parse_positive_int(entry.get("quantity_units"))
             if entry_price is None or broker_qty is None:
                 continue
             stored_qty = parse_positive_int(strategy_context.get("position_qty"))
@@ -559,6 +562,8 @@ class DeltaStrangleStrategy(BaseStrategy):
         if self.open_legs:
             return
 
+        if monotonic() < self._next_entry_attempt:
+            return
         ce_label = self._pick_leg("CE")
         pe_label = self._pick_leg("PE")
         if not ce_label or not pe_label:
@@ -627,6 +632,10 @@ class DeltaStrangleStrategy(BaseStrategy):
             strategy_context=self._leg_strategy_context(ce_leg),
         )
         if not ok_ce:
+            # No accepted first leg. Avoid re-running the same risk decision
+            # on every tick. Exit handling never goes through this cooldown.
+            if self.trade_mode == "SHADOW":
+                self._next_entry_attempt = monotonic() + 60.0
             return
         self.last_entry_date = now_ist.date()
         self.open_legs[ce_label] = ce_leg
@@ -768,6 +777,7 @@ class DeltaStrangleStrategy(BaseStrategy):
                 else (str(resolved_token) if resolved_token not in (None, "") else None)
             ),
             position_label=label,
+            require_position_evidence=self.trade_mode == "SHADOW" and purpose == OrderPurpose.EXIT,
             strategy_context=dict(strategy_context) if strategy_context else None,
         )
         routing_kwargs = self._routing_kwargs()
