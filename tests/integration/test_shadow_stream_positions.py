@@ -306,3 +306,58 @@ def test_rejected_first_leg_has_backoff(case, monkeypatch):
     clock.return_value = 61.1
     d.on_tick("BANKNIFTY_IDX", 63400)
     assert d._place_order.call_count == 2
+
+
+def test_intraday_strangle_external_covers_without_duplicate_orders(case, monkeypatch):
+    """30 Dec SHADOW sequence. Both trailing exits have no position label."""
+    from dataclasses import replace
+
+    ce, pe = "BANKNIFTY_OTM_CE_62800", "BANKNIFTY_OTM_PE_62400"
+    prices = {ce: 1074.0, pe: 796.95}
+    meta = {label: dict(underlying="BANKNIFTY", exchange="NFO", token=str(i), lot_size=30,
+                        kind="OTM_" + right, symbol=f"BANKNIFTY25JAN27{strike}{right}")
+            for i, (label, right, strike) in enumerate([(ce, "CE", 62800), (pe, "PE", 62400)], 1)}
+    case.risk.instrument_meta = meta
+    strategy = DeltaStrangleStrategy(meta, risk_manager=case.risk, env_prefix="BANKNIFTY_",
+                                     underlying_label="BANKNIFTY_IDX", entry_start_ist="00:00",
+                                     entry_end_ist="23:59", otm_steps=1, max_hold_minutes=40)
+
+    def booked(req, oid, price, owner):
+        req = replace(req, quantity=30, origin_execution_mode="SHADOW")
+        key, reason = derive_contract_key(req)
+        assert key, reason
+        response = OrderResponse(broker_order_id=oid, status="FILLED", message="fixture",
+                                 filled_quantity=30, average_price=price, virtual=True, execution_mode="SHADOW")
+        case.service.register_submission(
+            tenant_id="t", broker_account_id="a", strategy_id=owner, ownership_strategy_id=DELTA,
+            hub_order_id="hub-" + oid, contract_key=key, order_req=req, response=response,
+        )
+        return response
+
+    requests = {}
+    def submit(*, strategy_id, order_req):
+        assert order_req.purpose == OrderPurpose.ENTRY
+        label = order_req.position_label
+        assert label not in requests
+        requests[label] = order_req
+        return booked(order_req, "opening-" + label, prices[label], strategy_id)
+
+    monkeypatch.setattr("app.strategies.delta_strangle.place_order_via_bridge", submit)
+    for label, price in prices.items():
+        strategy.on_tick(label, price)
+    strategy.on_tick("BANKNIFTY_IDX", 62600)
+    assert set(strategy.open_legs) == set(case.risk.open_positions) == {ce, pe}
+
+    for label, price in ((pe, 785.45), (ce, 1065.4)):
+        cover = replace(requests[label], side=OrderSide.BUY, purpose=OrderPurpose.EXIT,
+                        position_label=None, strategy_context=None)
+        booked(cover, "exit-" + label, price, "system::position_trailing_lock")
+        # Even a subsequent stop-triggering quote must not send a second BUY.
+        strategy.on_tick(label, prices[label] * 2)
+        assert label not in strategy.open_legs
+        assert set(strategy.open_legs) == set(case.risk.open_positions)
+
+    for _ in range(250):
+        strategy.on_tick("BANKNIFTY_IDX", 62600)
+    assert len(requests) == 2 and case.processed.claim_and_book.call_count == 4
+    assert not case.risk.open_positions and not case.manager().restored_positions
