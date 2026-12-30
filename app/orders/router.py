@@ -490,6 +490,30 @@ def _limits_for_underlying(underlying: Optional[str]) -> dict[str, Optional[floa
     return limits
 
 
+def _shadow_pair_limit(process_mode, runner_mode, strategy_id, request, positions, underlying, lot_size, limit):
+    """Allow only the matching short put of a virtual one-lot strangle."""
+    if (process_mode != "SHADOW" or runner_mode != "SHADOW" or strategy_id != "delta_strangle"
+            or limit != 1 or request.purpose != OrderPurpose.ENTRY or request.quantity != 1
+            or getattr(request.side, "value", None) != "SELL" or not request.symbol.endswith("PE")
+            or underlying not in {"NIFTY", "BANKNIFTY", "SENSEX"}
+            or _strategy_risk_limits().get("shadow_pair_max_open_lots") != 2):
+        return limit
+    context = request.strategy_context or {}
+    call = context.get("paired_call")
+    if (context.get("leg_role") != "PE" or not isinstance(call, str) or not call.endswith("CE")
+            or _infer_underlying_from_symbol(call) != underlying):
+        return limit
+    active = [p for p in positions if _position_quantity(p)
+              and _infer_underlying_from_symbol(_position_symbol(p)) == underlying]
+    if len(active) != 1:
+        return limit
+    row = active[0]
+    virtual = row.get("virtual") if isinstance(row, dict) else getattr(row, "virtual", None)
+    if virtual is True and _position_symbol(row) == call and _position_quantity(row) == -lot_size:
+        return 2
+    return limit
+
+
 def _open_lots_for_underlying(positions: list[object], underlying: Optional[str]) -> float:
     if not underlying:
         return 0.0
@@ -1509,6 +1533,11 @@ class OrderRouter:
             limits = _limits_for_underlying(underlying)
             max_lots_per_trade = limits.get("max_lots_per_trade")
             max_open_lots = limits.get("max_open_lots")
+            if runner_mode == "SHADOW" and self._process_mode == "SHADOW":
+                max_open_lots = _shadow_pair_limit(
+                    self._process_mode, runner_mode, strategy_id, order_req, positions or [],
+                    underlying, lot_size, max_open_lots,
+                )
             cap_reason: Optional[str] = None
             original_lots = effective_lots
             if max_lots_per_trade is not None and effective_lots > int(max_lots_per_trade):

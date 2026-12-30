@@ -12,6 +12,7 @@ from datetime import datetime, time, timezone, timedelta, date
 from typing import Any, Callable, Dict, Optional, List
 
 from app.strategies.base import BaseStrategy
+from app.core.signal_metrics import NON_SUBMITTED_STATUSES
 from app.config.boot_config import StrategyValueResolver
 from app.config.settings import get_settings
 from app.core.logging_utils import log_event
@@ -819,7 +820,9 @@ class PutMomentumScalperStrategy(BaseStrategy):
         strategy_context: Optional[Dict[str, Any]] = None,
     ) -> OrderResponse:
         meta = self.instrument_meta.get(label)
-        if not meta:
+        retained_exit = (purpose == OrderPurpose.EXIT and
+                         self._order_identity_by_label.get(label, {}).get("symbol_token"))
+        if not meta and not retained_exit:
             logger.error("[%s] No meta for %s", self.env_prefix, label)
             return OrderResponse(
                 broker_order_id=label,
@@ -828,6 +831,8 @@ class PutMomentumScalperStrategy(BaseStrategy):
                 filled_quantity=0,
                 average_price=None,
             )
+        if purpose == OrderPurpose.ENTRY:
+            self._order_identity_by_label.pop(label, None)
         broker_symbol, exchange, token = self._resolve_order_identity(label)
         order_req = OrderRequest(
             symbol=broker_symbol,
@@ -842,6 +847,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             purpose=purpose,
             exchange=exchange,
             symbol_token=str(token) if token is not None else None,
+            require_position_evidence=purpose == OrderPurpose.EXIT and self.trade_mode == "SHADOW",
             position_label=label,
             strategy_context=dict(strategy_context) if strategy_context else None,
         )
@@ -1001,8 +1007,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             minimum=1,
         )
         state.bars_5m.append({"h": candle.h, "l": candle.low, "c": candle.c})
-        if len(state.bars_5m) > 100:
-            state.bars_5m = state.bars_5m[-100:]
+        # Session-scoped. Trimming the list freezes the time-stop bar counter.
 
         # lightweight VWAP proxy using closes
         state.vwap_sum_pv += candle.c
@@ -1038,6 +1043,8 @@ class PutMomentumScalperStrategy(BaseStrategy):
                 self._sync_position_state_to_risk_manager()
             return
 
+        if not self.selector_entries_allowed:
+            return
         if live_disable_entries:
             self._reject_entry(
                 candle=candle,
@@ -1294,7 +1301,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             strategy_context=position_context,
         )
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             self._reject_entry(
                 candle=candle,
                 timeframe_seconds=self.timeframe_5m,
@@ -1449,7 +1456,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
         finally:
             self._exit_in_flight = False
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             if self._is_no_position_exit_rejection(resp):
                 logger.warning(
                     "[%s] Retiring stale PUT_MOM position after no-position exit rejection | label=%s broker_symbol=%s reason=%s status=%s msg=%s",

@@ -338,6 +338,7 @@ def pick_index_options_strikes(
     steps_itm: int = 1,
     segments: Optional[Iterable[str]] = None,
     expiry_dt: Optional[datetime] = None,
+    paired_index: bool = False,
 ) -> dict:
     """
     Generic helper to pick ATM + OTM CE/PE options for an index (e.g. NIFTY) or a
@@ -348,6 +349,12 @@ def pick_index_options_strikes(
     """
     base_symbol = base_symbol.upper()
     segments_upper = {seg.upper() for seg in (segments or ["NFO", "NSEFO"])}
+    if paired_index:
+        # The NIFTY prefix also matches NIFTYNXT50 and NIFTYFPI. SENSEX
+        # similarly matches SENSEX50. Each has its own expiries and spacing.
+        if "name" not in df:
+            raise RuntimeError("Index option chain requires an exact underlying name")
+        df = df[df["name"].astype(str).str.strip().str.upper() == base_symbol]
     df = df.copy()
     #    df["expiry_dt"] = pd.to_datetime(df["expiry"], errors="coerce")
     df["expiry_dt"] = pd.to_datetime(
@@ -442,6 +449,24 @@ def pick_index_options_strikes(
     itm_ce_strike = nearest_available_strike(itm_ce_strike)
     itm_pe_strike = nearest_available_strike(itm_pe_strike)
 
+    if paired_index:
+        # Count distinct listed strikes on either side of ATM. Rounding
+        # targets to the closest contract can relabel the same token twice.
+        calls = set(chain.loc[chain["symbol"].str.endswith("CE"), "strike_val"])
+        puts = set(chain.loc[chain["symbol"].str.endswith("PE"), "strike_val"])
+        strikes = sorted(calls & puts)
+        if not strikes:
+            raise RuntimeError(f"No paired strikes for {base_symbol}")
+        atm_strike = nearest_available_strike(index_ltp)
+        center = strikes.index(atm_strike)
+        depth = min(center, len(strikes) - 1 - center)
+        steps_otm_list = [s for s in steps_otm_list if s <= depth]
+        if not steps_otm_list or not 1 <= steps_itm <= depth:
+            raise RuntimeError(f"Insufficient paired strikes around {base_symbol} ATM")
+        itm_ce_strike = strikes[center - steps_itm]
+        itm_pe_strike = strikes[center + steps_itm]
+        strike_step = strikes[center + 1] - atm_strike
+
     # Pick the best matching option row for strike and CE/PE suffix.
     def pick_row(strike_val: float, suffix: str):
         sub = chain[
@@ -471,8 +496,12 @@ def pick_index_options_strikes(
     atm_pe = pick_row(atm_strike, "PE")
     otm_pairs = []
     for step in steps_otm_list:
-        otm_ce_strike = nearest_available_strike(atm_strike + step * strike_step)
-        otm_pe_strike = nearest_available_strike(atm_strike - step * strike_step)
+        if paired_index:
+            otm_ce_strike = strikes[center + step]
+            otm_pe_strike = strikes[center - step]
+        else:
+            otm_ce_strike = nearest_available_strike(atm_strike + step * strike_step)
+            otm_pe_strike = nearest_available_strike(atm_strike - step * strike_step)
         otm_pairs.append(
             {
                 "step": step,

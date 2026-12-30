@@ -89,7 +89,7 @@ from app.runners.stream_runtime import (
     start_health_server as _start_health_server,
 )
 from app.runners.stream_event_queue import LatestPerKeyDispatcher, StreamEventQueue
-from app.runners.stream_position_quotes import hub_position_symbols, retain_position_quotes
+from app.runners.stream_position_quotes import held_tick_label, hub_position_symbols, retain_position_quotes
 from app.runners.stream_strategy_helpers import (
     iter_instruments as _iter_instruments,
     normalize_strategy_entries as _normalize_strategy_entries,
@@ -141,8 +141,10 @@ def _refresh_strategy_instances_after_atm_update(
             inst.refresh_atm_labels(new_instrument_meta)
         if hasattr(inst, "refresh_meta"):
             inst.refresh_meta(new_instrument_meta)
+        elif isinstance(inst, (PutMomentumScalperStrategy, PutReversionWriterStrategy, ExclusiveNiftyCeBuyStrategy)):
+            inst.instrument_meta = new_instrument_meta
         if hasattr(inst, "open_legs"):
-            if reconcile_open_legs and hasattr(inst, "reconcile_open_legs"):
+            if (reconcile_open_legs or isinstance(inst, DeltaStrangleStrategy)) and hasattr(inst, "reconcile_open_legs"):
                 result = inst.reconcile_open_legs(
                     new_instrument_meta,
                     previous_instrument_meta=previous_instrument_meta,
@@ -805,6 +807,7 @@ def _should_dispatch_strategy_bar(
     is_strategy_selected: Callable[[str, str], bool],
     is_strict_target_strategy: Callable[[Any], bool],
     strict_cutoff_reached: Callable[[datetime], bool],
+    entry_only: bool = False,
 ) -> bool:
     strategy_name = str(strategy_row.get("name") or "")
     strategy_underlying = str(strategy_row.get("underlying") or "")
@@ -835,7 +838,10 @@ def _should_dispatch_strategy_bar(
             reason="instrument_policy_blocked",
         )
         return False
-    if not is_strategy_selected(strategy_underlying, strategy_name):
+    selected = is_strategy_selected(strategy_underlying, strategy_name)
+    if entry_only and strategy_underlying == underlying_label:
+        strategy_row["instance"].selector_entries_allowed = selected
+    if not selected and not entry_only:
         _log_strategy_bar_skip(
             logger_obj=logger,
             bar_label=bar_label,
@@ -2909,6 +2915,10 @@ def stream_multi_instruments(
                         delta_qty_override if delta_qty_override else delta_qty_per_leg
                     ),
                     delta_qty_per_leg_by_underlying=per_underlying,
+                    entry_start_ist=params.get("entry_start_ist", "09:20"),
+                    entry_end_ist=params.get("entry_end_ist", "15:00"),
+                    otm_steps=params.get("otm_steps"),
+                    max_hold_minutes=params.get("max_hold_minutes"),
                     sl_pct=float(params.get("sl_pct", 0.30)),
                     tp_pct=float(params.get("tp_pct", 0.30)),
                     config_resolver=resolver,
@@ -3316,6 +3326,14 @@ def stream_multi_instruments(
         min_hold_seconds_override=min_hold_override,
     )
     strategy_selector: Optional[StrategySelector] = None
+    entry_only = bool(selection_cfg_raw.get("entry_only", False))
+    if entry_only:
+        if (trade_mode != "SHADOW" or _stream_operating_mode_str != "HUB_AUTHORITATIVE"
+                or not selector_config.enabled or selector_config.ema20_authoritative_underlyings):
+            raise ValueError("Entry-only rotation requires authoritative SHADOW Hub selection")
+        for row in strategies:
+            row["instance"].selector_entries_allowed = False
+    fresh_selector_bars: Dict[str, datetime] = {}
     selector_context_builders: Dict[str, MarketContextBuilder] = {}
     selector_eval_timeframes: Dict[str, set[int]] = {}
     selector_regime_classifiers: Dict[str, RegimeClassifier] = {}
@@ -3713,16 +3731,22 @@ def stream_multi_instruments(
         key = str(underlying_label or "").strip().upper()
         if not key:
             return
+        eval_timeframes = selector_eval_timeframes.get(key)
+        if entry_only and eval_timeframes and int(timeframe_seconds) not in eval_timeframes:
+            return
         builder = selector_context_builders.setdefault(key, MarketContextBuilder())
         context = builder.build(
             candle=candle,
             indicators=indicators if isinstance(indicators, dict) else {},
         )
-        eval_timeframes = selector_eval_timeframes.get(key)
         if eval_timeframes and int(timeframe_seconds) not in eval_timeframes:
             return
         classifier = selector_regime_classifiers.setdefault(key, RegimeClassifier())
         regime = classifier.update(context)
+        if entry_only and publish_state:
+            end = getattr(candle, "end_ts", None)
+            if isinstance(end, datetime) and end.tzinfo is not None:
+                fresh_selector_bars[key] = end
         decision = strategy_selector.select(
             underlying=key,
             regime=regime,
@@ -3748,6 +3772,10 @@ def stream_multi_instruments(
     def _is_strategy_selected(underlying_label: str, strategy_name: str) -> bool:
         if strategy_selector is None:
             return True
+        if entry_only:
+            last = fresh_selector_bars.get(underlying_label)
+            if last is None or not 0 <= (datetime.now(timezone.utc) - last).total_seconds() <= 90:
+                return False
         # EMA20 dynamic-policy authority is scoped by underlying so selector
         # bypasses cannot leak into unrelated instruments.
         if (
@@ -3778,6 +3806,11 @@ def stream_multi_instruments(
                 key,
                 ema_period=selector_ema_period,
             )
+            if entry_only:
+                selector_tf = int(selection_cfg_raw["timeframe_seconds"])
+                if selector_ema_period not in ema_periods_by_tf.get(selector_tf, []):
+                    raise ValueError("Selector timeframe lacks its EMA")
+                selector_eval_timeframes[key] = {selector_tf}
             logger.info(
                 "Strategy selector context | underlying=%s ema_period=%d eval_timeframes=%s",
                 key,
@@ -3938,14 +3971,17 @@ def stream_multi_instruments(
             startup_snapshot.get("attached_strategies_by_underlying", {}).keys()
         ),
     )
-    _validate_required_strategy_attachments(
+    missing_attachments = _validate_required_strategy_attachments(
         trade_mode=trade_mode,
         strategies=strategies,
         instrument_policy_snapshot=instrument_policy_snapshot,
         enabled_strategy_names=[
             name for name, enabled in initial_flags.items() if bool(enabled)
         ],
+        required_strategy_names=initial_flags if entry_only else _REQUIRED_RUNTIME_ATTACHMENT_NAMES,
     )
+    if entry_only and (missing_attachments or unroutable_strategies):
+        raise RuntimeError("Incomplete strategy attachments or Hub routes for SHADOW rotation")
 
     strategy_id_by_name: Dict[str, StrategyId] = {}
     for row in strategies:
@@ -4186,6 +4222,7 @@ def stream_multi_instruments(
                 is_strategy_selected=_is_strategy_selected,
                 is_strict_target_strategy=_is_strict_target_strategy,
                 strict_cutoff_reached=_strict_cutoff_reached,
+                entry_only=entry_only,
             ):
                 continue
             signal_metrics.mark_signal_checked()
@@ -4509,7 +4546,7 @@ def stream_multi_instruments(
             strategy = strat["instance"]
             strategy_underlying = strat["underlying"]
             if position_only:
-                if not isinstance(strategy, Ema20Strategy):
+                if not entry_only and not isinstance(strategy, Ema20Strategy):
                     continue
                 if canonical_underlying_key(strategy_underlying) != meta.get("underlying"):
                     continue
@@ -4521,13 +4558,20 @@ def stream_multi_instruments(
                 strategy_underlying, strat["name"]
             ):
                 continue
-            if not _is_strategy_selected(strategy_underlying, strat["name"]):
+            selected = _is_strategy_selected(strategy_underlying, strat["name"])
+            if entry_only:
+                strategy.selector_entries_allowed = selected and not position_only
+            elif not selected:
                 continue
             if _is_strict_target_strategy(strat["name"]) and _strict_cutoff_reached(ts):
                 continue
             signal_metrics.mark_signal_checked()
             if isinstance(strategy, Ema20Strategy):
                 strategy.on_tick(label, ltp, quote_meta=meta)
+            elif entry_only:
+                held = held_tick_label(strategy, meta)
+                if held or not position_only:
+                    strategy.on_tick(held or label, ltp)
             else:
                 strategy.on_tick(label, ltp)
 

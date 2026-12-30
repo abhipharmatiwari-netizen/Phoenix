@@ -1354,6 +1354,8 @@ class Ema20Strategy(BaseStrategy):
             self._rsi_prev_prev = prev_rsi
             self._rsi_prev = rsi
 
+        if not self.selector_entries_allowed:
+            return
         if self._is_before_first_entry(candle):
             self._emit_gate_decision(
                 candle=candle,

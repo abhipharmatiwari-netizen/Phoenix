@@ -16,6 +16,24 @@ from app.core.universe_builder import (
 logger = logging.getLogger(__name__)
 
 
+def held_tick_label(strategy: Any, meta: dict[str, Any]) -> str | None:
+    """Match a held contract even when its moneyness label has changed."""
+    state = getattr(strategy, "state", None)
+    position = getattr(state, "position", None)
+    if position is True:  # The reversion writer keeps the identity on its state.
+        position = state
+    positions = [position] if position else (getattr(strategy, "open_legs", {}) or {}).values()
+    for held in positions:
+        symbol = getattr(held, "broker_symbol", None)
+        token = getattr(held, "symbol_token", None)
+        if not symbol or symbol != (meta.get("symbol") or meta.get("tradingsymbol")):
+            continue
+        if token and str(token) != str(meta.get("token")):
+            continue
+        return getattr(held, "option_label", None) or held.label
+    return None
+
+
 def hub_position_symbols(runtime: Any) -> set[str]:
     """Read the last broker position snapshot, plus entries awaiting the next sync."""
     symbols = {

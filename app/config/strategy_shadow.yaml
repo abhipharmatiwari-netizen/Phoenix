@@ -1,0 +1,189 @@
+# Local SHADOW only. The loader preserves the base risk and universe settings.
+# December 2026 retrospective candidates. SENSEX has no retained bars and uses
+# provisional BANKNIFTY profiles until its own sessions can be evaluated.
+shadow_pair_max_open_lots: 2
+indicators:
+  timeframes:
+    60: {ema: {periods: [20, 50]}}
+    300: {ema: {periods: [20, 50]}}
+    900: {ema: {periods: [20]}}
+instruments:
+  NIFTY_IDX: &index
+    enabled: true
+    allowed_strategies: [ema20_strategy, delta_strangle, exclusive_nifty_ce_buy, put_momentum_scalper, put_reversion_writer]
+  BANKNIFTY_IDX: *index
+  SENSEX_IDX: *index
+  FINNIFTY_IDX: {enabled: false}
+  MIDCPNIFTY_IDX: {enabled: false}
+  NG_FUT: {enabled: false}
+
+strategy_selection:
+  enabled: true
+  entry_only: true
+  timeframe_seconds: 60
+  max_active_per_underlying: 2
+  min_hold_seconds: 0
+  ema20_is_authoritative: false
+  ema20_authoritative_underlyings: []
+  mapping:
+    NIFTY_IDX: &rotation
+      TRENDING_UP: [exclusive_nifty_ce_buy, put_reversion_writer]
+      TRENDING_DOWN: [put_momentum_scalper]
+      TRENDING: [ema20_strategy, put_reversion_writer]
+      NORMAL: [ema20_strategy, put_reversion_writer]
+      CHOPPY: [delta_strangle]
+      HIGH_VOL: []
+      NO_TRADE: []
+    BANKNIFTY_IDX: *rotation
+    SENSEX_IDX: *rotation
+
+strategies:
+  - name: ema20_strategy
+    enabled: true
+    instruments:
+      - label: NIFTY_IDX
+        first_entry_time: "10:15"
+        min_adx: 22
+        tp_pct: 0.20
+        trail_buffer_pct: 0.06
+        trail_trigger_pct: 0.08
+      - label: BANKNIFTY_IDX
+      - label: SENSEX_IDX
+    params:
+      timeframe_seconds: 60
+      ema_period: 20
+      min_atr: 0.0
+      require_rsi_falling: true
+      use_adx_filter: true
+      adx_period: 14
+      min_adx: 14
+      require_bearish_di: true
+      min_di_spread: 0
+      first_entry_time: "10:45"
+      square_off_time: "14:15"
+      sl_pct: 0.24
+      tp_pct: 0.12
+      trail_trigger_pct: 0.15
+      trail_buffer_pct: 0.03
+      dynamic_policy:
+        enabled: true
+        policy_id: shadow_index_ema_v1
+        freeze_on_entry: true
+        hold_bars: 3
+        profiles:
+          TRENDING_UP: {disable_entries: true}
+          NORMAL: {require_bearish_di: true}
+          CHOPPY: {disable_entries: true}
+          HIGH_VOL: {disable_entries: true}
+          NO_TRADE: {disable_entries: true}
+
+  - name: exclusive_nifty_ce_buy
+    enabled: true
+    instruments:
+      - label: NIFTY_IDX
+        macd_near: 1.0
+        min_adx: 12
+        rsi_max: 75
+        vol_quantile: 0.55
+      - label: BANKNIFTY_IDX
+      - label: SENSEX_IDX
+    params:
+      timeframe_seconds: 30
+      session_start: "09:45"
+      last_entry_time: "14:30"
+      squareoff_time: "15:15"
+      max_trades_per_day: 1
+      lots_per_trade: 1
+      vol_quantile: 0.15
+      min_adx: 18
+      min_di_spread: 0
+      ema_atr_buffer: 0.05
+      rsi_min: 45
+      rsi_max: 68
+      macd_near: 0
+      macd_hist_min: 0
+      allow_near_macd: true
+      sl_atr: 1.8
+      tp_atr: 2.5
+      dynamic_policy:
+        enabled: true
+        policy_id: shadow_index_ce_v1
+        freeze_on_entry: true
+        hold_bars: 3
+        profiles: &safety
+          HIGH_VOL: {disable_entries: true}
+          NO_TRADE: {disable_entries: true}
+
+  - name: put_momentum_scalper
+    enabled: true
+    instruments:
+      - label: NIFTY_IDX
+        timeframe_seconds_5m: 300
+        rsi_max: 55
+      - label: BANKNIFTY_IDX
+      - label: SENSEX_IDX
+    params:
+      timeframe_seconds_5m: 60
+      timeframe_seconds_15m: 900
+      entry_start: "09:30"
+      entry_end: "14:30"
+      min_atr_ratio: 0.0004
+      trend_ema_tolerance_ratio: 0.0015
+      rsi_min: 15
+      rsi_max: 40
+      rsi_falling_bars_required: 1
+      lookback_breakdown_bars: 3
+      option_sl_pct: 0.10
+      final_tp_r: 1.0
+      max_bars_in_trade: 3
+      strike_mode: ATM
+      lots_per_trade: 1
+      dynamic_policy:
+        enabled: true
+        policy_id: shadow_index_put_v1
+        freeze_on_entry: true
+        hold_bars: 3
+        profiles: *safety
+
+  - name: put_reversion_writer
+    enabled: true
+    instruments:
+      - label: NIFTY_IDX
+        support_lookback_bars: 4
+        breakdown_buffer_pct: 0
+        sl_pct: 0.24
+      - label: BANKNIFTY_IDX
+      - label: SENSEX_IDX
+    params:
+      timeframe_seconds_5m: 60
+      initial_window_bars: 3
+      support_lookback_bars: 16
+      breakdown_buffer_pct: 0.0003
+      rsi_oversold_level: 35
+      rsi_recovery_level: 42
+      sl_pct: 0.10
+      tp_decay_pct: 0.12
+      max_bars_in_trade: 10
+      otm_steps: 2
+      lots_per_trade: 1
+      morning_entry_start: "09:30"
+      morning_entry_end: "12:00"
+      afternoon_entry_start: "12:00"
+      afternoon_entry_end: "14:30"
+
+  - name: delta_strangle
+    enabled: true
+    instruments:
+      - label: NIFTY_IDX
+        entry_start_ist: "12:15"
+        sl_pct: 0.30
+      - label: BANKNIFTY_IDX
+      - label: SENSEX_IDX
+    params:
+      entry_start_ist: "09:45"
+      entry_end_ist: "14:00"
+      max_hold_minutes: 40
+      otm_steps: 2
+      sl_pct: 0.25
+      tp_pct: 0.10
+      delta_qty_per_leg: 1
