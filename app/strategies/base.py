@@ -10,6 +10,10 @@ from typing import Protocol, Any, Dict
 
 # Common interface for strategy implementations.
 class BaseStrategy(Protocol):
+    # In entry-only selection mode the runner sets this before each callback.
+    # Deselected strategies still maintain indicators and manage existing risk.
+    selector_entries_allowed: bool = True
+
     def on_tick(self, label: str, ltp: float) -> None: ...
 
     def on_bar(

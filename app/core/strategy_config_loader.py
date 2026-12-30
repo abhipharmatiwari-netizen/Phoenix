@@ -197,6 +197,20 @@ def load_strategy_env_from_yaml(
         logger.warning("YAML config %s not found, skipping env loading", path)
         return {}
 
+    if resolved == DEFAULT_STRATEGY_ENV_PATH and os.getenv("PHOENIX_SHADOW_ROTATION") == "true":
+        if (os.getenv("TRADE_MODE") != "SHADOW" or os.getenv("REQUIRE_LIVE_TRADE_MODE") != "false"
+                or os.getenv("CONTROL_PLANE_BACKEND") != "postgres"
+                or any(os.getenv(key) != "true" for key in (
+                    "ENABLE_MULTI_HUB", "USE_HUB_ROUTER", "AUTO_STRATEGY_SELECT_ENABLED",
+                    "HUB_ROUTE_VALIDATION_FAIL_FAST"))):
+            raise ValueError("SHADOW rotation requires SHADOW mode, PostgreSQL, Hub and automatic selection")
+        rotation = _load_yaml_mapping(CONFIG_DIR / "strategy_shadow.yaml")
+        for section in ("strategies", "instruments", "strategy_selection", "indicators"):
+            cfg[section] = rotation[section]
+        for index in ("nifty", "banknifty", "sensex"):
+            cfg[index].update(options_enabled=True, delta_enabled=True)
+        cfg["risk"]["risk_limits"]["shadow_pair_max_open_lots"] = rotation["shadow_pair_max_open_lots"]
+
     cfg = _validate_schema(resolved, cfg, _StrategyEnvSchema)
 
     if (

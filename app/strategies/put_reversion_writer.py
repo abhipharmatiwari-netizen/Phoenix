@@ -12,6 +12,7 @@ from datetime import datetime, time, timezone, timedelta
 from typing import Any, Dict, Optional, List
 
 from app.strategies.base import BaseStrategy
+from app.core.signal_metrics import NON_SUBMITTED_STATUSES
 from app.config.boot_config import StrategyValueResolver
 from app.config.settings import get_settings
 from app.orders.strategy_bridge import place_order_via_bridge
@@ -315,7 +316,9 @@ class PutReversionWriterStrategy(BaseStrategy):
         purpose: Optional[OrderPurpose] = None,
     ) -> OrderResponse:
         meta = self.instrument_meta.get(label)
-        if not meta:
+        retained_exit = (purpose == OrderPurpose.EXIT and
+                         self._order_identity_by_label.get(label, {}).get("symbol_token"))
+        if not meta and not retained_exit:
             logger.error("[%s] No meta for %s", self.env_prefix, label)
             return OrderResponse(
                 broker_order_id=label,
@@ -324,6 +327,8 @@ class PutReversionWriterStrategy(BaseStrategy):
                 filled_quantity=0,
                 average_price=None,
             )
+        if purpose == OrderPurpose.ENTRY:
+            self._order_identity_by_label.pop(label, None)
         broker_symbol, exchange, token = self._resolve_order_identity(label)
         order_req = OrderRequest(
             symbol=broker_symbol,
@@ -338,6 +343,8 @@ class PutReversionWriterStrategy(BaseStrategy):
             purpose=purpose,
             exchange=exchange,
             symbol_token=str(token) if token is not None else None,
+            position_label=label,
+            require_position_evidence=purpose == OrderPurpose.EXIT and self.trade_mode == "SHADOW",
         )
         routing_kwargs = self._routing_kwargs()
         return place_order_via_bridge(
@@ -380,8 +387,7 @@ class PutReversionWriterStrategy(BaseStrategy):
     def _handle_5m_bar(self, candle: Any, indicators: Dict[str, Any], ist_dt: datetime) -> None:
         state = self.state
         state.bars_5m.append({"h": candle.h, "l": candle.low, "c": candle.c})
-        if len(state.bars_5m) > 200:
-            state.bars_5m = state.bars_5m[-200:]
+        # Preserve opening support and absolute bar indices until the daily reset.
 
         rsi = indicators.get("rsi")
         macd_hist = indicators.get("macd_hist")
@@ -406,16 +412,24 @@ class PutReversionWriterStrategy(BaseStrategy):
             return
         if not self._has_fake_breakdown_and_recovery(candle, indicators, vwap, ema20):
             return
-        self._enter_position(candle)
+        if self.selector_entries_allowed:
+            self._enter_position(candle)
 
     # Update support level from recent bars.
     def _update_support(self, candle: Any) -> None:
         state = self.state
         # support from first M bars or rolling N-bar low
-        if len(state.bars_5m) >= self.config.initial_window_bars:
-            initial_window = state.bars_5m[: self.config.initial_window_bars]
+        # A candle cannot break a support level which includes its own low.
+        # Keep the original level through the two-bar recovery window.
+        prior = state.bars_5m[:-1]
+        if state.pending_recovery and state.breakdown_index is not None:
+            if len(state.bars_5m) - state.breakdown_index <= 2:
+                return
+            state.pending_recovery = False
+        if len(prior) >= self.config.initial_window_bars:
+            initial_window = prior[: self.config.initial_window_bars]
             lows_initial = [b["l"] for b in initial_window]
-            rolling = state.bars_5m[-self.config.support_lookback_bars :]
+            rolling = prior[-self.config.support_lookback_bars :]
             lows_rolling = [b["l"] for b in rolling]
             candidate = min(lows_initial + lows_rolling) if (lows_initial or lows_rolling) else None
             if candidate:
@@ -494,7 +508,7 @@ class PutReversionWriterStrategy(BaseStrategy):
             purpose=OrderPurpose.ENTRY,
         )
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             logger.warning("[%s] Entry rejected for %s: %s", self.env_prefix, option_label, getattr(resp, "message", ""))
             return
         self._remember_order_identity(option_label)
@@ -604,7 +618,7 @@ class PutReversionWriterStrategy(BaseStrategy):
         finally:
             self._exit_in_flight = False
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             attempt, wait_s, opened = self._register_exit_failure(now_mono=monotonic())
             if opened:
                 logger.error(

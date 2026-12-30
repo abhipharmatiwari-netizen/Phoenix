@@ -20,6 +20,7 @@ import numpy as np
 from pathlib import Path
 
 from app.strategies.base import BaseStrategy
+from app.core.signal_metrics import NON_SUBMITTED_STATUSES
 from app.config.boot_config import StrategyValueResolver
 from app.config.settings import get_settings
 from app.strategies.adaptive.adapter import AdaptivePolicyAdapter, OverrideRule
@@ -693,7 +694,9 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         strategy_context: Optional[Dict[str, Any]] = None,
     ) -> OrderResponse:
         meta = self.instrument_meta.get(label)
-        if not meta:
+        retained_exit = (purpose == OrderPurpose.EXIT and
+                         self._order_identity_by_label.get(label, {}).get("symbol_token"))
+        if not meta and not retained_exit:
             logger.error("[%s] No meta for %s", self.env_prefix, label)
             return OrderResponse(
                 broker_order_id=label,
@@ -702,6 +705,8 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
                 filled_quantity=0,
                 average_price=None,
             )
+        if purpose == OrderPurpose.ENTRY:
+            self._order_identity_by_label.pop(label, None)
         broker_symbol, exchange, token = self._resolve_order_identity(label)
         order_req = OrderRequest(
             symbol=broker_symbol,
@@ -716,6 +721,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             purpose=purpose,
             exchange=exchange,
             symbol_token=str(token) if token is not None else None,
+            require_position_evidence=purpose == OrderPurpose.EXIT and self.trade_mode == "SHADOW",
             position_label=label,
             strategy_context=dict(strategy_context) if strategy_context else None,
         )
@@ -1209,6 +1215,9 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             return
 
         # Pending entry triggers on the first tick after the signal bar
+        if not self.selector_entries_allowed:
+            self._discard_pending_entry()
+            return
         if (
             label == self.underlying_label
             and state.pending_entry_at
@@ -1221,6 +1230,11 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
                 state.pending_entry_underlying = None
                 return
             self._enter_position(underlying_price=ltp, ts=now_ist)
+
+    def _discard_pending_entry(self) -> None:
+        self.state.pending_entry_at = None
+        self.state.pending_entry_atr = None
+        self.state.pending_entry_underlying = None
 
     # Handle bar-close updates for signals and exits.
     def on_bar(
@@ -1289,6 +1303,13 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
 
         if state.cooldown_bars > 0:
             state.cooldown_bars -= 1
+
+        if not self.selector_entries_allowed or live_disable_entries:
+            self._discard_pending_entry()
+            self.prev_macd = indicators.get("macd")
+            self.prev_macd_signal = indicators.get("macd_signal")
+            if not self.selector_entries_allowed:
+                return
 
         if state.position:
             self._log_entry_skip(
@@ -1425,7 +1446,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             strategy_context=position_context,
         )
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             logger.warning(
                 "[%s] Entry rejected for %s: %s",
                 self.env_prefix,
@@ -1472,6 +1493,17 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         )
 
     # Manage exits and trailing logic on each bar.
+    def _position_is_tracked(self, pos: PositionState) -> bool:
+        if pos.option_label in getattr(self.risk_manager, "open_positions", {}):
+            return True
+        if self.trade_mode != "SHADOW" or os.getenv("PHOENIX_SHADOW_ROTATION") != "true":
+            return False
+        # Stream-local risk state can lag the authoritative SHADOW runner.
+        # Include pending entries. The router independently requires evidence.
+        from app.hub.runtime import get_hub_runtime
+        from app.runners.stream_position_quotes import hub_position_symbols
+        return bool(pos.broker_symbol and pos.broker_symbol.upper() in hub_position_symbols(get_hub_runtime()))
+
     def _manage_position_on_bar(self, candle: Any, indicators: Dict[str, Any]) -> None:
         state = self.state
         pos = state.position
@@ -1483,8 +1515,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         # If the label no longer exists in the risk manager, the position is gone —
         # clear stale state so the strategy does not fire a phantom SELL.
         if self.risk_manager is not None:
-            open_positions = getattr(self.risk_manager, "open_positions", {})
-            if pos.option_label not in open_positions:
+            if not self._position_is_tracked(pos):
                 logger.warning(
                     "[%s] Skipping SL/TP management — %s not in risk_manager.open_positions "
                     "(position reconciled externally); clearing stale position state",
@@ -1547,8 +1578,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         # This prevents placing a phantom SELL when the position was reconciled away
         # externally (e.g. BROKER_SYNC closed it under a universe-relabeled label).
         if self.risk_manager is not None:
-            open_positions = getattr(self.risk_manager, "open_positions", {})
-            if pos.option_label not in open_positions:
+            if not self._position_is_tracked(pos):
                 logger.warning(
                     "[%s] Aborting exit for %s — label not in risk_manager.open_positions "
                     "(position reconciled externally); clearing stale position state",
@@ -1612,7 +1642,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         finally:
             self._exit_in_flight = False
         status = str(getattr(resp, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             attempt, wait_s, opened = self._register_exit_failure(now_mono=monotonic())
             if opened:
                 logger.error(

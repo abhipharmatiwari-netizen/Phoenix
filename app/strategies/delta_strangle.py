@@ -1,10 +1,4 @@
-"""Strategy module for delta strangles (§5 bridge into hub risk/execution).
-
-Tenancy note:
-- Strategies now pass tenant_id and broker_account_id resolved from Settings into
-  strategy_bridge so hub routing always has explicit IDs.
-- Adding more tenants does not require more env vars; new tenants live in Firestore.
-"""
+"""Intraday strangles routed through the strategy bridge and Hub."""
 
 from __future__ import annotations
 
@@ -17,6 +11,7 @@ from typing import Any, Dict, Optional
 
 from app.core.order_client import AngelOrderClient
 from app.core.risk_manager import RiskManager
+from app.core.signal_metrics import NON_SUBMITTED_STATUSES
 from app.strategies.base import BaseStrategy
 from app.config.settings import get_settings
 from app.config.boot_config import StrategyValueResolver
@@ -68,12 +63,11 @@ class OpenLeg:
 # Daily delta-based strangle strategy.
 class DeltaStrangleStrategy(BaseStrategy):
     """
-    Simple daily strangle: sell a fixed qty of CE and PE targeting ~0.2 delta.
+    Sell one call and one put using the available OTM strike ladder.
 
     - No indicator dependency; fires once per day inside the entry window (IST).
     - CE/PE labels can be overridden via env (<PREFIX>DELTA_CE_LABEL / DELTA_PE_LABEL).
-    - Delta targeting is best-effort: prefers far OTM strikes available in instrument_meta.
-    - Uses existing RiskManager for execution/persistence if provided; otherwise falls back to AngelOrderClient.
+    - Without a configured strike step, select the farthest available OTM strikes.
     """
 
     # Initialize strategy configuration and state.
@@ -91,6 +85,8 @@ class DeltaStrangleStrategy(BaseStrategy):
         delta_qty_per_leg_by_underlying: Optional[Dict[str, Any]] = None,
         entry_start_ist: str = "09:20",
         entry_end_ist: str = "15:00",
+        otm_steps: Optional[int] = None,
+        max_hold_minutes: Optional[int] = None,
         sl_pct: float = 0.30,
         tp_pct: float = 0.30,
         config_resolver: Optional[StrategyValueResolver] = None,
@@ -119,11 +115,18 @@ class DeltaStrangleStrategy(BaseStrategy):
             self._use_hub_router_flag = settings.use_hub_router_for_nifty_delta
         elif self.env_prefix == "BANKNIFTY_":
             self._use_hub_router_flag = settings.use_hub_router_for_banknifty_delta
+        elif self.env_prefix == "SENSEX_":
+            self._use_hub_router_flag = settings.use_hub_router_for_sensex_options
         else:
             self._use_hub_router_flag = False
 
         self.entry_start = self._parse_time(entry_start_ist) or time(9, 20)
         self.entry_end = self._parse_time(entry_end_ist) or time(15, 0)
+        self.otm_steps = otm_steps
+        self.max_hold_minutes = max_hold_minutes
+        self._unpaired: set[str] = set()
+        self._next_entry_attempt = 0.0
+        self._held_meta: dict[str, dict] = {}
 
         self.ce_override = self._env("DELTA_CE_LABEL")
         self.pe_override = self._env("DELTA_PE_LABEL")
@@ -208,6 +211,14 @@ class DeltaStrangleStrategy(BaseStrategy):
     # Refresh instrument metadata.
     def refresh_meta(self, instrument_meta: Dict[str, Dict[str, Any]]) -> None:
         self.instrument_meta = instrument_meta
+
+    def reconcile_open_legs(self, instrument_meta, *, previous_instrument_meta=None):
+        # Orders and held ticks keep the original identity through an ATM relabel.
+        self.instrument_meta = instrument_meta
+        for label in self.open_legs:
+            if label in (previous_instrument_meta or {}):
+                self._held_meta.setdefault(label, previous_instrument_meta[label])
+        return {"preserved": len(self.open_legs)}
 
     # Read an env var using the strategy prefix.
     def _env(self, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -426,6 +437,8 @@ class DeltaStrangleStrategy(BaseStrategy):
             )
             entry_price = parse_non_negative_float(entry.get("entry_price"))
             broker_qty = parse_positive_int(entry.get("qty"))
+            if entry.get("shadow_entry_order_id"):
+                broker_qty = parse_positive_int(entry.get("quantity_units"))
             if entry_price is None or broker_qty is None:
                 continue
             stored_qty = parse_positive_int(strategy_context.get("position_qty"))
@@ -520,7 +533,13 @@ class DeltaStrangleStrategy(BaseStrategy):
         self.last_price[label] = ltp
         if self.open_legs and label in self.open_legs:
             self._maybe_exit_leg(label, ltp)
-        if label != self.underlying_label:
+        if self.max_hold_minutes and label == self.underlying_label:
+            now = datetime.now(timezone.utc)
+            for leg in list(self.open_legs.values()):
+                if (leg.label in self._unpaired or _to_ist(now).time() >= time(15, 15)
+                        or now >= leg.entry_time + timedelta(minutes=self.max_hold_minutes)):
+                    self._exit_leg(leg, reason="TIME", ltp=self.last_price.get(leg.label, leg.entry_price))
+        if label != self.underlying_label or not self.selector_entries_allowed:
             return
         self._maybe_fire_strangle()
 
@@ -543,6 +562,8 @@ class DeltaStrangleStrategy(BaseStrategy):
         if self.open_legs:
             return
 
+        if monotonic() < self._next_entry_attempt:
+            return
         ce_label = self._pick_leg("CE")
         pe_label = self._pick_leg("PE")
         if not ce_label or not pe_label:
@@ -610,30 +631,33 @@ class DeltaStrangleStrategy(BaseStrategy):
             symbol_token=ce_token,
             strategy_context=self._leg_strategy_context(ce_leg),
         )
-        ok_pe = self._place_order(
-            pe_label,
-            "SELL",
-            qty_in_lots,
-            pe_price,
-            role="PE",
-            purpose=OrderPurpose.ENTRY,
-            ml_info=None,
-            broker_symbol=pe_symbol,
-            exchange=pe_exchange,
-            symbol_token=pe_token,
-            strategy_context=self._leg_strategy_context(pe_leg),
-        )
-        if ok_ce or ok_pe:
-            self.last_entry_date = now_ist.date()
-        if ok_ce:
-            self.open_legs[ce_label] = ce_leg
-            self._order_identity_by_label[ce_label] = {
-                "broker_symbol": ce_leg.broker_symbol,
-                "exchange": ce_leg.exchange,
-                "symbol_token": ce_leg.symbol_token,
-            }
-            self._reset_exit_retry_state(ce_label)
-            self._sync_leg_state_to_risk_manager(ce_leg)
+        if not ok_ce:
+            # No accepted first leg. Avoid re-running the same risk decision
+            # on every tick. Exit handling never goes through this cooldown.
+            if self.trade_mode == "SHADOW":
+                self._next_entry_attempt = monotonic() + 60.0
+            return
+        self.last_entry_date = now_ist.date()
+        self.open_legs[ce_label] = ce_leg
+        self._remember_order_identity(ce_label)
+        self._reset_exit_retry_state(ce_label)
+        self._sync_leg_state_to_risk_manager(ce_leg)
+        try:
+            ok_pe = self._place_order(
+                pe_label, "SELL", qty_in_lots, pe_price, role="PE",
+                purpose=OrderPurpose.ENTRY, ml_info=None, broker_symbol=pe_symbol,
+                exchange=pe_exchange, symbol_token=pe_token,
+                strategy_context={**self._leg_strategy_context(pe_leg), "paired_call": ce_symbol},
+            )
+        except Exception:
+            # An ambiguous broker acknowledgement needs reconciliation. Keep
+            # tracking the accepted call and never resubmit the pair today.
+            logger.exception("Delta put submission outcome unknown, reconciliation required")
+            raise
+        if not ok_pe:
+            self._unpaired.add(ce_label)
+            self._exit_leg(ce_leg, reason="UNPAIRED", ltp=ce_price)
+            return
         if ok_pe:
             self.open_legs[pe_label] = pe_leg
             self._order_identity_by_label[pe_label] = {
@@ -680,6 +704,12 @@ class DeltaStrangleStrategy(BaseStrategy):
             )
             return None
 
+        if self.otm_steps is not None:
+            ordered = sorted(candidates, reverse=side == "PE")
+            if not 1 <= self.otm_steps <= len(ordered):
+                return None
+            return ordered[self.otm_steps - 1][1]
+
         # For a strangle, we want far OTM strikes.
         # Pick the highest strike for CE and the lowest strike for PE.
         if side == "CE":
@@ -704,7 +734,7 @@ class DeltaStrangleStrategy(BaseStrategy):
         symbol_token: Optional[str] = None,
         strategy_context: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        meta = self.instrument_meta.get(label)
+        meta = (self._held_meta.get(label) if purpose == OrderPurpose.EXIT else None) or self.instrument_meta.get(label)
         if not meta:
             logger.error(
                 "[%s] No meta for %s, cannot place order", self.env_prefix, label
@@ -747,6 +777,7 @@ class DeltaStrangleStrategy(BaseStrategy):
                 else (str(resolved_token) if resolved_token not in (None, "") else None)
             ),
             position_label=label,
+            require_position_evidence=self.trade_mode == "SHADOW" and purpose == OrderPurpose.EXIT,
             strategy_context=dict(strategy_context) if strategy_context else None,
         )
         routing_kwargs = self._routing_kwargs()
@@ -762,7 +793,7 @@ class DeltaStrangleStrategy(BaseStrategy):
             return False
 
         status = str(getattr(response, "status", "")).upper()
-        if status in {"REJECTED", "FAILED"}:
+        if status in NON_SUBMITTED_STATUSES:
             logger.warning(
                 "[%s] Order rejected for %s: %s",
                 self.env_prefix,
@@ -870,6 +901,8 @@ class DeltaStrangleStrategy(BaseStrategy):
         self._reset_exit_retry_state(leg.label)
         if ok:
             self.open_legs.pop(leg.label, None)
+            self._held_meta.pop(leg.label, None)
+            self._unpaired.discard(leg.label)
         return ok
 
     # Check SL/TP conditions for an open leg.
@@ -878,6 +911,9 @@ class DeltaStrangleStrategy(BaseStrategy):
         if not leg:
             return
         if leg.side != "SELL":
+            return
+        if label in self._unpaired:
+            self._exit_leg(leg, reason="UNPAIRED", ltp=ltp)
             return
         if ltp >= leg.sl_price:
             self._exit_leg(leg, reason="SL", ltp=ltp)

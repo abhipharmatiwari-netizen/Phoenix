@@ -156,6 +156,14 @@ def sync_open_position_state(
     if risk_manager is None or not label:
         return
 
+    if getattr(risk_manager, "shadow_fill_projection", False) is True:
+        # The Hub owns quantities and lifetime. A late bar or submission ACK
+        # must never recreate a position after a confirmed exit.
+        from app.core.shadow_stream_positions import update_context
+
+        update_context(risk_manager, label, strategy_context)
+        return
+
     existing = {}
     open_positions = getattr(risk_manager, "open_positions", None)
     if isinstance(open_positions, dict):

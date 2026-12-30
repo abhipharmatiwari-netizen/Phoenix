@@ -621,6 +621,7 @@ def _build_index_underlying(
             else ["NFO", "NSEFO"]
         )
 
+    rotation = os.getenv("TRADE_MODE") == "SHADOW" and os.getenv("PHOENIX_SHADOW_ROTATION") == "true"
     opts = pick_index_options_strikes(
         df,
         base_symbol=symbol_pattern,
@@ -628,6 +629,7 @@ def _build_index_underlying(
         steps_otm=otm_steps,
         steps_itm=itm_steps,
         segments=option_segments,
+        paired_index=rotation,
     )
 
     lot_size = (
@@ -767,6 +769,9 @@ def _build_index_underlying(
             ]
         )
 
+    if rotation:
+        for option in instruments[1:]:
+            option["strike"] = float(option["label"].rsplit("_", 1)[-1])
     return instruments
 
 

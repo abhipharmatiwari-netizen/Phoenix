@@ -195,6 +195,7 @@ class OrderLifecycleService:
         self._last_order_states: Dict[str, OrderLifecycleState] = {}
         self._position_records: Dict[str, InternalPosition] = {}
         self.on_position_closed: Optional[Callable[[SubmissionContext], None]] = None
+        self.on_shadow_position_fill: Optional[Callable[[SubmissionContext, InternalPosition], None]] = None
         self.on_order_activity: Optional[Callable[[BrokerAccountId], None]] = None
         self._entry_labels: dict[str, tuple[str, str]] = {}
         self._virtual_entries: dict[str, str] = {}
@@ -2220,6 +2221,16 @@ class OrderLifecycleService:
         )
         unmatched_exit = self._is_exit_like(ctx) and fill_realized_pnl is None
         self._contexts.pop(order_key, None)
+        if (atomic and mode == "SHADOW" and not unmatched_exit and self.on_shadow_position_fill
+                and ctx.position_scope_key):
+            record = self.get_position_record(scope_key=ctx.position_scope_key)
+            if (record and record.position_id == ctx.position_id and self.is_virtual_entry(record)
+                    and record.position_state in {PositionState.OPEN, PositionState.PARTIALLY_EXITED,
+                                                  PositionState.FLAT_PENDING_CONFIRMATION}):
+                try:
+                    self.on_shadow_position_fill(ctx, record)
+                except Exception:
+                    logger.exception("shadow_position_projection_failed")
         if self._is_exit_like(ctx) and not unmatched_exit:
             closed = self._position_records.get(ctx.position_scope_key)
             if closed is not None and closed.net_qty == 0:
