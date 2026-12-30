@@ -21,6 +21,7 @@ from pathlib import Path
 
 from app.strategies.base import BaseStrategy
 from app.core.signal_metrics import NON_SUBMITTED_STATUSES
+from app.core.shadow_stream_positions import confirmed_closed
 from app.config.boot_config import StrategyValueResolver
 from app.config.settings import get_settings
 from app.strategies.adaptive.adapter import AdaptivePolicyAdapter, OverrideRule
@@ -69,6 +70,7 @@ class PositionState:
     broker_symbol: Optional[str] = None
     exchange: Optional[str] = None
     symbol_token: Optional[str] = None
+    entry_order_id: Optional[str] = None
 
 
 # Rolling indicator buffers for signal generation.
@@ -410,6 +412,12 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
 
     # Reset state for a new trading day.
     def _reset_if_new_day(self, current_dt: datetime) -> None:
+        pos = self.state.position
+        if pos and confirmed_closed(self.risk_manager, pos.option_label, getattr(pos, "entry_order_id", None),
+                                    pos.broker_symbol, self._strategy_id):
+            self._order_identity_by_label.pop(pos.option_label, None)
+            self.state.position = None
+            self._reset_exit_retry_state()
         d = current_dt.date()
         if self.state.last_reset_date == d:
             return
@@ -562,6 +570,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             broker_symbol=broker_symbol,
             exchange=exchange,
             symbol_token=symbol_token,
+            entry_order_id=entry.get("shadow_entry_order_id"),
         )
         self.state.last_reset_date = restored_entry_time.date()
         self.state.trades_today = max(int(self.state.trades_today), 1)
@@ -1473,6 +1482,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             broker_symbol=broker_symbol,
             exchange=exchange,
             symbol_token=symbol_token,
+            entry_order_id=getattr(resp, "broker_order_id", None),
         )
         self._reset_exit_retry_state()
         state.ema_fail_count = 0

@@ -35,6 +35,26 @@ def _save(manager):
     dashboard_bus.bootstrap_positions(manager.open_positions)
 
 
+def _retire(manager, label):
+    # The Hub worker must not mutate strategy state while a tick is executing.
+    # Publish the exact opening identity for the stream to observe on its next
+    # tick or bar. A later opening at the same label has a different order ID.
+    pos = manager.open_positions.pop(label)
+    manager.restored_positions.pop(label, None)
+    if pos.get("shadow_entry_order_id"):
+        if not hasattr(manager, "shadow_closed_orders"):
+            manager.shadow_closed_orders = {}
+        manager.shadow_closed_orders[label] = (
+            pos["shadow_entry_order_id"], pos["tradingsymbol"], pos["strategy_name"],
+        )
+
+
+def confirmed_closed(manager, label, opening, symbol, owner):
+    if not opening or not symbol or not _enabled(manager):
+        return False
+    return getattr(manager, "shadow_closed_orders", {}).get(label) == (opening, symbol, owner)
+
+
 def update_context(manager, label, context):
     """Only refresh the strategy's own trailing fields on an existing holding."""
     if not _enabled(manager):
@@ -76,8 +96,7 @@ def project_fill(manager, ctx, record):
             if ctx.side == pos["side"] or abs(record.net_qty) >= pos["quantity_units"]:
                 return
             if record.net_qty == 0:
-                del positions[label]
-                manager.restored_positions.pop(label, None)
+                _retire(manager, label)
                 _save(manager)
                 return
         elif ctx.purpose == "ENTRY" and ctx.broker_order_id == opening:
@@ -248,8 +267,7 @@ def recover_closed(manager, runtime):
         if any(manager.open_positions.get(k) != candidates[k] for k in closed):
             return 0
         for label in closed:
-            manager.open_positions.pop(label)
-            manager.restored_positions.pop(label, None)
+            _retire(manager, label)
         _save(manager)
     logger.info("shadow_stream.confirmed_closed_positions count=%d", len(closed))
     return len(closed)

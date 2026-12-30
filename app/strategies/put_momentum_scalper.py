@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional, List
 
 from app.strategies.base import BaseStrategy
 from app.core.signal_metrics import NON_SUBMITTED_STATUSES
+from app.core.shadow_stream_positions import confirmed_closed
 from app.config.boot_config import StrategyValueResolver
 from app.config.settings import get_settings
 from app.core.logging_utils import log_event
@@ -83,6 +84,7 @@ class OptionPosition:
     broker_symbol: Optional[str] = None
     exchange: Optional[str] = None
     symbol_token: Optional[str] = None
+    entry_order_id: Optional[str] = None
 
 
 # Rolling indicator and position state per instrument.
@@ -524,6 +526,12 @@ class PutMomentumScalperStrategy(BaseStrategy):
 
     # Reset state for a new trading day.
     def _reset_if_new_day(self, current_dt: datetime) -> None:
+        pos = self.state.position
+        if pos and confirmed_closed(self.risk_manager, pos.label, getattr(pos, "entry_order_id", None),
+                                    pos.broker_symbol, self._strategy_id):
+            self._order_identity_by_label.pop(pos.label, None)
+            self.state.position = None
+            self._reset_exit_retry_state()
         d = current_dt.date()
         if self.state.last_reset_date == d:
             return
@@ -675,6 +683,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             broker_symbol=broker_symbol,
             exchange=exchange,
             symbol_token=symbol_token,
+            entry_order_id=entry.get("shadow_entry_order_id"),
         )
         self.state.bars_5m = [
             {"h": 0.0, "l": 0.0, "c": 0.0}
@@ -1333,6 +1342,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             broker_symbol=broker_symbol,
             exchange=exchange,
             symbol_token=symbol_token,
+            entry_order_id=getattr(resp, "broker_order_id", None),
         )
         self._reset_exit_retry_state()
         self._adaptive_policy.mark_entry_committed()

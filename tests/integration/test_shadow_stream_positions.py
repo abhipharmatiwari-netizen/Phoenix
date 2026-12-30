@@ -202,6 +202,57 @@ def test_478_restart_and_account_protection(case, monkeypatch):
     assert stream.recover_closed(case.risk, case.hub) == 0
 
 
+@pytest.mark.parametrize("different_order", [True, False])
+def test_deferred_recovery_retires_only_the_original_restored_leg(case, monkeypatch, different_order):
+    cur, row = seed_stale(case, monkeypatch)
+    case.risk.open_positions.clear()
+    case.risk.restored_positions.clear()
+    fill(case)
+    restored = case.manager()
+    strategy = DeltaStrangleStrategy(restored.instrument_meta, risk_manager=restored,
+                                    env_prefix="BANKNIFTY_", underlying_label="BANKNIFTY_IDX",
+                                    max_hold_minutes=40)
+    assert LABEL in strategy.open_legs
+    strategy._place_order = Mock(side_effect=AssertionError("unexpected exit"))
+    strategy.selector_entries_allowed = False
+    cur.fetchall.return_value = [row]
+    case.store.set_positions("a", [])
+    assert stream.recover_closed(restored, case.hub) == 1
+    if different_order:
+        strategy._entry_order_ids[LABEL] = "later-opening"
+    strategy.on_tick(LABEL, 100)
+    assert (LABEL in strategy.open_legs) is different_order
+    if not different_order:
+        strategy.on_tick("BANKNIFTY_IDX", 63400)
+        assert not strategy._order_identity_by_label
+    strategy._place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("owner", ["put_momentum_scalper", "exclusive_nifty_ce_buy"])
+def test_signal_strategy_retires_confirmed_hub_exit_on_next_tick(case, monkeypatch, owner):
+    from app.strategies.put_momentum_scalper import PutMomentumScalperStrategy
+    from app.strategies.exclusive_nifty_ce_buy import ExclusiveNiftyCeBuyStrategy
+    monkeypatch.setattr("app.strategies.exclusive_nifty_ce_buy.build_exclusive_nifty_ce_indicator_store",
+                        lambda **kwargs: None)
+    fill(case, strategy=owner)
+    case.risk.open_positions[LABEL]["strategy_context"].update(
+        stop_price=90, partial_tp=110, final_tp=120, breakdown_high=63500,
+        entry_underlying_price=63400, entry_atr=12, sl_price=90, target_price=125,
+    )
+    case.risk._persist_state()
+    restored = case.manager()
+    cls = PutMomentumScalperStrategy if owner == "put_momentum_scalper" else ExclusiveNiftyCeBuyStrategy
+    strategy = cls(restored.instrument_meta, None, restored, env_prefix="BANKNIFTY_",
+                   underlying_label="BANKNIFTY_IDX")
+    assert strategy.state.position.entry_order_id == "opening"
+    strategy._exit_position = Mock()
+    case.hub.iter_legacy_risk_managers = lambda: [("a", restored)]
+    fill(case, "exit", exit=True, strategy=owner)
+    strategy.on_tick(LABEL, 80)
+    assert strategy.state.position is None
+    strategy._exit_position.assert_not_called()
+
+
 @pytest.mark.parametrize("reason", ["duplicate", "different entry", "partial", "pending", "mode", "position",
                                     "stale orders", "db error", "hold", "unknown"])
 def test_recovery_preserves_unproven_exposure(case, monkeypatch, reason):
