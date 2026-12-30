@@ -532,6 +532,7 @@ class PutMomentumScalperStrategy(BaseStrategy):
             self._order_identity_by_label.pop(pos.label, None)
             self.state.position = None
             self._reset_exit_retry_state()
+            self._adaptive_policy.mark_position_closed()
         d = current_dt.date()
         if self.state.last_reset_date == d:
             return

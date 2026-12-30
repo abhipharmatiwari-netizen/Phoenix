@@ -246,11 +246,21 @@ def test_signal_strategy_retires_confirmed_hub_exit_on_next_tick(case, monkeypat
                    underlying_label="BANKNIFTY_IDX")
     assert strategy.state.position.entry_order_id == "opening"
     strategy._exit_position = Mock()
+    strategy._adaptive_policy.mark_position_closed = Mock()
+    if owner == "exclusive_nifty_ce_buy":
+        strategy.cooldown_bars_cfg = 4
+        strategy.state.ema_fail_count = 2
+        strategy.state.pending_entry_at = datetime.now(timezone.utc)
     case.hub.iter_legacy_risk_managers = lambda: [("a", restored)]
     fill(case, "exit", exit=True, strategy=owner)
     strategy.on_tick(LABEL, 80)
     assert strategy.state.position is None
     strategy._exit_position.assert_not_called()
+    strategy._adaptive_policy.mark_position_closed.assert_called_once()
+    if owner == "exclusive_nifty_ce_buy":
+        assert strategy.state.cooldown_bars == 4
+        assert strategy.state.ema_fail_count == 0
+        assert strategy.state.pending_entry_at is None
 
 
 @pytest.mark.parametrize("reason", ["duplicate", "different entry", "partial", "pending", "mode", "position",

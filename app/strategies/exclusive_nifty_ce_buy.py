@@ -416,8 +416,7 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
         if pos and confirmed_closed(self.risk_manager, pos.option_label, getattr(pos, "entry_order_id", None),
                                     pos.broker_symbol, self._strategy_id):
             self._order_identity_by_label.pop(pos.option_label, None)
-            self.state.position = None
-            self._reset_exit_retry_state()
+            self._finish_exit()
         d = current_dt.date()
         if self.state.last_reset_date == d:
             return
@@ -1678,7 +1677,6 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
                     wait_s,
                 )
             return
-        self._reset_exit_retry_state()
         logger.info(
             "[%s] EXIT Exclusive_Nifty_CE_Buy | opt=%s qty=%d price=%.3f reason=%s",
             self.env_prefix,
@@ -1687,12 +1685,15 @@ class ExclusiveNiftyCeBuyStrategy(BaseStrategy):
             ltp,
             reason,
         )
-        state.position = None
-        state.cooldown_bars = self.cooldown_bars_cfg
-        state.ema_fail_count = 0
-        state.pending_entry_at = None
-        state.pending_entry_atr = None
-        state.pending_entry_underlying = None
+        self._finish_exit()
+
+    def _finish_exit(self) -> None:
+        """Apply the same re-entry delay to strategy and Hub closes."""
+        self._reset_exit_retry_state()
+        self.state.position = None
+        self.state.cooldown_bars = self.cooldown_bars_cfg
+        self.state.ema_fail_count = 0
+        self._discard_pending_entry()
         self._adaptive_policy.mark_position_closed()
 
     # Force exit any open position.
