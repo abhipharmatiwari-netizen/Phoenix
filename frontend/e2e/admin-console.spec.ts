@@ -43,7 +43,7 @@ async function installMockWebSocket(page: Page): Promise<void> {
           this.onmessage?.(new MessageEvent('message', {
             data: JSON.stringify({
               timestamp: new Date().toISOString(),
-              trade_mode: 'LIVE',
+              trade_mode: localStorage.getItem('mock.trade_mode') || 'LIVE',
               pnl: { realized: 2500, open: 400, invalid_marks_count: 0 },
               strategy_selection: [{ selected_strategies: ['ema20'] }],
               instruments: [{ tick_time: new Date().toISOString() }],
@@ -67,8 +67,8 @@ async function installMockWebSocket(page: Page): Promise<void> {
   });
 }
 
-async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number }): Promise<void> {
-  const token = unsignedJwt('admin');
+async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number }, role = 'admin'): Promise<void> {
+  const token = unsignedJwt(role);
   const healthSummary = {
     timestamp: NOW,
     status: 'ok',
@@ -151,7 +151,7 @@ async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number
           id: 'operator-1',
           email: 'operator@example.com',
           name: 'Operator',
-          role: 'admin',
+          role,
         },
       }),
     });
@@ -165,10 +165,10 @@ async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number
         id: 'operator-1',
         email: 'operator@example.com',
         name: 'Operator',
-        role: 'admin',
+        role,
         tenant_ids: ['tenant-1'],
         broker_account_ids: ['A1'],
-        can_access_all_tenants: true,
+        can_access_all_tenants: role === 'admin',
       }),
     });
   });
@@ -267,7 +267,7 @@ async function routeConsoleApis(page: Page, counters: { adminSummaryHits: number
   });
 }
 
-async function loginAsAdmin(page: Page): Promise<void> {
+async function loginToConsole(page: Page): Promise<void> {
   await page.goto('/login');
   await page.getByLabel('Email').fill('operator@example.com');
   await page.getByLabel('Password').fill('correct horse battery staple');
@@ -277,6 +277,128 @@ async function loginAsAdmin(page: Page): Promise<void> {
 
 test.beforeEach(async ({ page }) => {
   await installMockWebSocket(page);
+});
+
+async function mockShadowOverview(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem('phoenix.tenant_id', 'tenant-1');
+    localStorage.setItem('mock.trade_mode', 'SHADOW');
+  });
+  await routeConsoleApis(page, { adminSummaryHits: 0 });
+  await page.route('**/bff/admin/health/summary', route => route.fulfill({ json: {
+    timestamp: new Date().toISOString(), status: 'ok', trade_mode: 'SHADOW',
+    readiness: { ready: true }, tracked_account_count: 1,
+    per_account_staleness: [{ last_sync_ts: new Date().toISOString(), stale: false }],
+    kill_switch: { source: 'not_live', ready: true, active_count: 0, divergent: false, legacy_active: false },
+  } }));
+  return page.getByRole('region', { name: 'Operator Readiness' });
+}
+
+function switchState(scope?: 'GLOBAL' | 'TENANT' | 'ACCOUNT', scopeId = 'GLOBAL') {
+  return {
+    source: 'kill_switch_manager', trade_mode: 'SHADOW', active_count: scope ? 1 : 0,
+    records: scope ? [{ scope, scope_id: scopeId, state: 'TRIPPED', block_exits: scope !== 'GLOBAL' }] : [],
+    legacy_kill_switch: { active: false, publisher_seen: true },
+    divergence: { divergent: false, durable_global_active: scope === 'GLOBAL' },
+  };
+}
+
+test('Overview tracks trips, failed reads and fresh clears without mutating safety', async ({ page }) => {
+  const banner = await mockShadowOverview(page);
+  let response = switchState('GLOBAL');
+  let fail = false;
+  const methods: string[] = [];
+  await page.route('**/bff/admin/kill-switch/**', async route => {
+    const request = route.request();
+    methods.push(request.method());
+    expect(request.headers().authorization).toMatch(/^Bearer /);
+    await route.fulfill(fail ? { status: 503, json: {} } : { json: response });
+  });
+  await page.route('**/bff/tenant/me/accounts', route => route.fulfill({
+    json: { tenant_id: 'tenant-1', accounts: [{ broker_account_id: 'A1' }] },
+  }));
+  await loginToConsole(page);
+  const status = banner.getByRole('status');
+  const lamp = banner.locator('.overview-light');
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+  await expect(status).toContainText('Kill switch tripped');
+  await expect(status).toContainText('Global · Entries blocked');
+  await expect(banner).not.toContainText('Healthy');
+  await expect(lamp).toHaveCSS('background-color', 'rgb(239, 68, 68)');
+  await expect(banner.getByRole('link', { name: 'View Safety' })).toHaveAttribute('href', '/safety');
+  await page.setViewportSize({ width: 390, height: 844 });
+  response = switchState('ACCOUNT', 'A1');
+  await refresh.click();
+  await expect(status).toContainText('Account · Entries and exits blocked');
+  await expect(lamp).toBeInViewport();
+  expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  response = switchState();
+  await refresh.click();
+  await expect(status).toContainText('Healthy');
+  await expect(lamp).toHaveCSS('background-color', 'rgb(34, 197, 94)');
+  await expect(lamp).not.toHaveCSS('box-shadow', 'none');
+  fail = true;
+  await refresh.click();
+  await expect(status).toContainText('Unverified');
+  await expect(lamp).toHaveCSS('background-color', 'rgb(245, 158, 11)');
+  fail = false;
+  await refresh.click();
+  await expect(status).toContainText('Healthy');
+  expect([...new Set(methods)]).toEqual(['GET']);
+});
+
+test('Overview never requests privileged switch diagnostics for a viewer', async ({ page }) => {
+  await routeConsoleApis(page, { adminSummaryHits: 0 }, 'viewer');
+  let reads = 0;
+  await page.route('**/bff/admin/kill-switch/**', route => {
+    reads++;
+    return route.fulfill({ status: 403, json: {} });
+  });
+  await loginToConsole(page);
+  const banner = page.getByRole('region', { name: 'Operator Readiness' });
+  await expect(banner).toContainText('Admin source');
+  await expect(banner).toContainText('Unverified');
+  await expect(banner.getByRole('link', { name: 'View Safety' })).toHaveCount(0);
+  expect(reads).toBe(0);
+});
+
+test('Overview ignores a late clear from the previous tenant', async ({ page }) => {
+  const banner = await mockShadowOverview(page);
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  await page.route('**/bff/admin/kill-switch/state', async route => {
+    const first = ++reads === 1;
+    if (first) await delayed;
+    await route.fulfill({ json: first ? switchState() : switchState('TENANT', 'tenant-2') });
+  });
+  await loginToConsole(page);
+  await expect.poll(() => reads).toBe(1);
+  await page.evaluate(() => {
+    localStorage.setItem('phoenix.tenant_id', 'tenant-2');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'phoenix.tenant_id' }));
+  });
+  await expect(banner).toContainText('Selected tenant · Entries and exits blocked');
+  await expect(page.getByRole('combobox', { name: 'Tenant' })).toHaveValue('tenant-2');
+  const oldRead = page.waitForResponse('**/bff/admin/kill-switch/state');
+  release();
+  await (await oldRead).finished();
+  await expect(banner).toContainText('Kill switch tripped');
+  await expect(banner).not.toContainText('Healthy');
+});
+
+test('Overview expires a silent stream and detects a trip on the 30 second poll', async ({ page }) => {
+  await page.clock.install();
+  const banner = await mockShadowOverview(page);
+  let response = switchState();
+  await page.route('**/bff/admin/kill-switch/state', route => route.fulfill({ json: response }));
+  await loginToConsole(page);
+  await expect(banner).toContainText('Healthy');
+  await page.clock.fastForward(17_000);
+  await expect(banner).toContainText('Unverified');
+  response = switchState('GLOBAL');
+  await page.clock.fastForward(14_000);
+  await expect(banner).toContainText('Kill switch tripped');
 });
 
 test('login page desktop', async ({ page }) => {
@@ -374,12 +496,13 @@ test('overview page mobile uses authenticated admin summary', async ({ page }) =
     && response.status() === 200
   ));
 
-  await loginAsAdmin(page);
+  await loginToConsole(page);
   await adminSummary;
 
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
   await expect(page.getByText('Admin source').first()).toBeVisible();
   await expect(page.getByText('Operator Readiness')).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Tenant' })).toHaveValue('tenant-2');
   const evidence = page.getByRole('region', { name: 'Execution and risk' });
   await expect(evidence.getByRole('heading', { name: /SHADOW.*VIRTUAL/ })).toBeVisible();
   await expect(evidence.getByText('stale quote')).toBeVisible();
@@ -392,13 +515,13 @@ test('safety page mobile uses authenticated admin summary', async ({ page }) => 
   const counters = { adminSummaryHits: 0 };
   await routeConsoleApis(page, counters);
 
-  await loginAsAdmin(page);
+  await loginToConsole(page);
   await page.getByRole('button', { name: 'Open navigation' }).click();
   const adminSummary = page.waitForResponse((response) => (
     new URL(response.url()).pathname === '/bff/admin/health/summary'
     && response.status() === 200
   ));
-  await page.getByRole('link', { name: 'Safety' }).click();
+  await page.getByRole('link', { name: 'Safety', exact: true }).click();
   await adminSummary;
 
   await expect(page.getByRole('heading', { name: 'Safety & Emergency Controls' })).toBeVisible();

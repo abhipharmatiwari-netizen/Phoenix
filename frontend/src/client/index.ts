@@ -229,6 +229,7 @@ export interface StrategyCandidateListResponse {
 
 interface RequestOptions {
   path: string;
+  cache?: RequestCache;
   method?: 'GET' | 'POST';
   body?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
@@ -381,6 +382,19 @@ export function setTenantId(tenantId: string): void {
   } else {
     safeLocalStorageRemoveItem(TENANT_STORAGE_KEY);
   }
+  window.dispatchEvent(new Event('phoenix-tenant-changed'));
+}
+
+export function subscribeTenantId(onChange: () => void): () => void {
+  function onStorage(event: StorageEvent) {
+    if (event.key === TENANT_STORAGE_KEY || event.key === null) onChange();
+  }
+  window.addEventListener('phoenix-tenant-changed', onChange);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener('phoenix-tenant-changed', onChange);
+    window.removeEventListener('storage', onStorage);
+  };
 }
 
 function dispatchAuthSessionChanged(): void {
@@ -613,6 +627,7 @@ async function refreshStoredSessionOnce(launchTicket?: string): Promise<string |
 
 async function request<T>({
   path,
+  cache,
   method = 'GET',
   body,
   query,
@@ -652,6 +667,7 @@ async function request<T>({
   const encodedBody = body === undefined ? undefined : JSON.stringify(body);
   const send = () => fetch(url, {
     method,
+    cache,
     credentials: 'include',
     headers: requestHeaders,
     body: encodedBody,
@@ -1164,6 +1180,7 @@ export const KillSwitchService = {
   getState(): Promise<KillSwitchStateResponse> {
     return request<KillSwitchStateResponse>({
       path: bffPath('/admin/kill-switch/state'),
+      cache: 'no-store',
     });
   },
 
