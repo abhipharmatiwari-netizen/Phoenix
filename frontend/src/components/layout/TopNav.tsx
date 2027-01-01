@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Menu } from 'react-feather';
 import { useAuth } from '../../auth/AuthContext';
-import { AdminService, getTenantId, setTenantId as persistTenantId } from '../../client';
+import { AdminService, getTenantId, setTenantId as persistTenantId, subscribeTenantId } from '../../client';
 import { ConsoleStatus, statusClass } from '../../lib/consoleUtils';
 import './TopNav.css';
 
@@ -29,6 +29,8 @@ const TopNav: React.FC<TopNavProps> = ({
   const [tenantId, setTenantId] = useState(getTenantId());
   const [tenantOptions, setTenantOptions] = useState<TenantOption[] | null>(null);
 
+  useEffect(() => subscribeTenantId(() => setTenantId(getTenantId())), []);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -37,6 +39,12 @@ const TopNav: React.FC<TopNavProps> = ({
         if (!cancelled) {
           setTenantOptions([]);
         }
+        return;
+      }
+
+      // The initial token supplies a role. Tenant entitlements arrive with /auth/me.
+      if (user.tenantIds === undefined && user.canAccessAllTenants === undefined) {
+        setTenantOptions(null);
         return;
       }
 

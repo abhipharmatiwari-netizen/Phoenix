@@ -236,6 +236,8 @@ button:disabled {
 }
 
 .overview-verdict {
+  --lamp: var(--color-warn);
+  --ink: var(--color-warn-fg);
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -247,7 +249,44 @@ button:disabled {
   margin-bottom: 1rem;
 }
 
-.overview-verdict span {
+.overview-safety,
+.overview-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.overview-actions {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.overview-actions a {
+  color: var(--color-brand);
+  font-weight: 600;
+  text-underline-offset: 3px;
+}
+
+.overview-light {
+  flex: 0 0 1rem;
+  height: 1rem;
+  margin: 0 0.35rem;
+  border-radius: 50%;
+  background: var(--lamp);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--lamp) 14%, transparent),
+              0 0 14px color-mix(in srgb, var(--lamp) 55%, transparent);
+}
+
+.overview-safety p {
+  margin: 0.25rem 0 0;
+  color: var(--ink);
+  font-size: 0.925rem;
+  font-weight: 600;
+}
+
+.overview-safety span {
   color: var(--color-text-muted);
   font-weight: 700;
 }
@@ -259,6 +298,8 @@ button:disabled {
 }
 
 .overview-verdict--healthy {
+  --lamp: var(--color-success);
+  --ink: var(--color-success-fg-strong);
   border-color: var(--color-success);
 }
 
@@ -267,11 +308,13 @@ button:disabled {
 }
 
 .overview-verdict--blocked {
+  --lamp: var(--color-danger);
+  --ink: var(--color-danger-fg);
   border-color: var(--color-danger);
 }
 
 .overview-verdict--unknown {
-  border-color: var(--color-text-disabled);
+  border-color: var(--color-warn);
 }
 
 .reason-list {
